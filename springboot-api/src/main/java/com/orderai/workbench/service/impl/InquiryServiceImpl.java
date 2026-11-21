@@ -930,11 +930,13 @@ public class InquiryServiceImpl implements InquiryService {
   }
 
   /**
-   * EN: Validate every required analysis field. A missing value is distinguished from a valid one
-   * through nullable Double/Boolean in the DTO; an invalid response is rejected so NO analysis
-   * field is written (the raw inquiry, however, is already committed and kept). error_message is
-   * internal diagnostics and is deliberately not part of inquiry data. 中文：校验每个必填分析字段。DTO 使用可空
-   * Double/Boolean 区分字段缺失与合法值；非法响应被拒绝，任何分析字段都不写入 （但原始咨询已提交且保留）。error_message 属于内部诊断信息，刻意不进入咨询数据。
+   * EN: Validate every required analysis field and the source/priority contract. A missing value is
+   * distinguished from a valid one through nullable Double/Boolean in the DTO; an invalid response
+   * is rejected so NO analysis field is written (the raw inquiry is already committed and kept).
+   * A RULE_BASED error_message is a safe fallback reason persisted only in analysis history, never
+   * copied to the current inquiry row. 中文：校验每个必填分析字段及来源/优先级契约。DTO 使用可空 Double/Boolean
+   * 区分字段缺失与合法值；非法响应被拒绝，任何分析字段都不写入（但原始咨询已提交且保留）。RULE_BASED 的
+   * error_message 是安全降级原因，只写入分析历史，绝不复制到当前咨询行。
    */
   private void validateAnalysis(InquiryAnalysisResponse analysis) {
     if (analysis == null
@@ -949,15 +951,19 @@ public class InquiryServiceImpl implements InquiryService {
         || confidence > 1.0) {
       throw invalidAnalysis("confidence");
     }
-    if (analysis.analysisSource() == null
-        || !ALLOWED_ANALYSIS_SOURCES.contains(analysis.analysisSource())) {
+    String source = analysis.analysisSource();
+    if (source == null || !ALLOWED_ANALYSIS_SOURCES.contains(source)) {
       throw invalidAnalysis("analysis_source");
     }
-    // EN: A priority, when present, must be whitelisted. Null is accepted for backward
-    //     compatibility with older Python responses (and RULE_BASED fallbacks) and is never written
-    //     to the current row by AnalysisFieldApplier. 中文：优先级只要出现就必须是白名单值；为兼容旧版 Python 响应与
-    //     RULE_BASED 降级，null 可接受，且 AnalysisFieldApplier 绝不把它写入当前行。
-    if (analysis.priority() != null && !ALLOWED_PRIORITIES.contains(analysis.priority())) {
+    // EN: The source decides the only legal priority shape: AI must carry a whitelisted value,
+    //     RULE_BASED must carry none. No default MEDIUM is applied to hide an invalid AI response.
+    // 中文：来源决定唯一合法的优先级形态：AI 必须带白名单值，RULE_BASED 必须不带优先级。
+    //     绝不用默认 MEDIUM 掩盖非法 AI 响应。
+    if (SOURCE_AI.equals(source)) {
+      if (analysis.priority() == null || !ALLOWED_PRIORITIES.contains(analysis.priority())) {
+        throw invalidAnalysis("priority");
+      }
+    } else if (analysis.priority() != null) {
       throw invalidAnalysis("priority");
     }
     Boolean needsReview = analysis.needsHumanReview();

@@ -33,6 +33,9 @@ public class AnalysisRunService {
   static final String STATUS_PROCESSING = "PROCESSING";
   static final String STATUS_SUCCESS = "SUCCESS";
   static final String STATUS_FAILED = "FAILED";
+  // EN: Only RULE_BASED carries a safe fallback reason; AI success must leave error_message null.
+  // 中文：只有 RULE_BASED 携带安全降级原因；AI 成功时 error_message 必须为 null。
+  private static final String SOURCE_RULE_BASED = "RULE_BASED";
 
   private final InquiryRepository inquiries;
   private final InquiryAnalysisRepository analyses;
@@ -93,15 +96,15 @@ public class AnalysisRunService {
   }
 
   /**
-   * EN: Short locked transaction that finalizes a SUCCESS attempt. Writes the AI result into the
-   * history row, then applies source-protected fields and advances current_analysis_id only when
-   * this version beats the current one; analysis_status changes only when this attempt is the newest
-   * one. A late older success therefore cannot desynchronize the current fields from the pointer.
-   * Any DB failure rolls back both writes (no half-success state).
+   * EN: Short locked transaction that finalizes a SUCCESS attempt. Writes the result into the
+   * history row (including a safe RULE_BASED fallback reason), then applies source-protected fields
+   * and advances current_analysis_id only when this version beats the current one; analysis_status
+   * changes only when this attempt is the newest one. A late older success therefore cannot
+   * desynchronize the current fields from the pointer. Any DB failure rolls back both writes.
    *
-   * <p>中文：完成 SUCCESS 尝试的短加锁事务。把 AI 结果写入历史行，仅当本次版本高于当前版本时才按来源保护规则更新咨询
-   * 并推进 current_analysis_id；仅当本次是最新尝试时更新 analysis_status。因此迟到的旧成功不会让当前字段与指针脱节。
-   * 任何数据库失败都会同时回滚两处写入（不产生半成功数据）。
+   * <p>中文：完成 SUCCESS 尝试的短加锁事务。把结果写入历史行（含 RULE_BASED 的安全降级原因），仅当本次版本高于当前版本时
+   * 才按来源保护规则更新咨询并推进 current_analysis_id；仅当本次是最新尝试时更新 analysis_status。因此迟到的旧成功
+   * 不会让当前字段与指针脱节。任何数据库失败都会同时回滚两处写入（不产生半成功数据）。
    */
   @Transactional(propagation = Propagation.REQUIRES_NEW)
   public InquiryAnalysis completeSuccess(
@@ -119,7 +122,11 @@ public class AnalysisRunService {
     row.suggestedReply = analysis.suggestedReply();
     row.analysisSource = analysis.analysisSource();
     row.status = STATUS_SUCCESS;
-    row.errorMessage = null;
+    // EN: Persist only the safe reason returned by Python on a RULE_BASED fallback. Never store
+    //     customer text, raw model output or exception details here.
+    // 中文：只持久化 Python 在 RULE_BASED 降级时返回的安全原因；绝不在此保存客户正文、模型原始输出或异常详情。
+    row.errorMessage =
+        SOURCE_RULE_BASED.equals(analysis.analysisSource()) ? analysis.errorMessage() : null;
     row.completedAt = LocalDateTime.now();
     analyses.saveAndFlush(row);
 

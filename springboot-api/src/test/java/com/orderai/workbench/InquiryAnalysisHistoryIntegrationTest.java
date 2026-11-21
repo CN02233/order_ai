@@ -167,6 +167,7 @@ class InquiryAnalysisHistoryIntegrationTest {
               assertThat(a.status).isEqualTo("SUCCESS");
               assertThat(a.category).isEqualTo("ORDER_QUERY");
               assertThat(a.priority).isEqualTo("HIGH");
+              assertThat(a.errorMessage).isNull(); // EN: AI success has no fallback reason. 中文：AI 成功没有降级原因。
               assertThat(a.completedAt).isNotNull();
             });
     InquiryAnalysis v1 = analyses.findByInquiry_IdAndVersion(row.id, 1).orElseThrow();
@@ -222,6 +223,70 @@ class InquiryAnalysisHistoryIntegrationTest {
     assertThat(reloaded.analysisStatus).isEqualTo("FAILED"); // EN: latest attempt failed. 中文：最新尝试失败。
     assertThat(analyses.findByInquiry_IdAndVersion(base.id, 2).orElseThrow().status)
         .isEqualTo("FAILED");
+  }
+
+  @Test
+  @DisplayName("AI response with null priority fails and keeps the previous successful analysis current")
+  void aiNullPriorityAfterSuccessKeepsCurrent() {
+    Inquiry base = seed("REFUND", "MEDIUM", "AI", "AI");
+    InquiryAnalysis first = appendSuccess(base, 1, "REFUND", "MEDIUM");
+    base.currentAnalysisId = first.id;
+    base.analysisStatus = "SUCCESS";
+    inquiries.saveAndFlush(base);
+
+    handler.defaultResponse = ok(aiJson("REFUND", null, true));
+
+    ReanalyzeResponse result = service.reanalyze(base.id);
+
+    assertThat(result.analysisStatus()).isEqualTo("FAILED");
+    assertThat(result.errorMessage()).isEqualTo("AI_INVALID_RESPONSE");
+    Inquiry reloaded = inquiries.findById(base.id).orElseThrow();
+    assertThat(reloaded.currentAnalysisId).isEqualTo(first.id);
+    assertThat(reloaded.category).isEqualTo("REFUND");
+    assertThat(reloaded.priority).isEqualTo("MEDIUM");
+    assertThat(reloaded.analysisStatus).isEqualTo("FAILED");
+    InquiryAnalysis failed = analyses.findByInquiry_IdAndVersion(base.id, 2).orElseThrow();
+    assertThat(failed.status).isEqualTo("FAILED");
+    assertThat(failed.errorMessage).isEqualTo("AI_INVALID_RESPONSE");
+    assertThat(failed.completedAt).isNotNull();
+  }
+
+  @Test
+  @DisplayName("AI response with illegal priority leaves FAILED history and no current analysis")
+  void aiIllegalPriorityLeavesFailedHistory() {
+    Inquiry base = seed("REFUND", "MEDIUM", "AI", "AI");
+    handler.defaultResponse = ok(aiJson("REFUND", "BOGUS", true));
+
+    ReanalyzeResponse result = service.reanalyze(base.id);
+
+    assertThat(result.analysisStatus()).isEqualTo("FAILED");
+    assertThat(result.errorMessage()).isEqualTo("AI_INVALID_RESPONSE");
+    Inquiry reloaded = inquiries.findById(base.id).orElseThrow();
+    assertThat(reloaded.currentAnalysisId).isNull();
+    assertThat(reloaded.analysisStatus).isEqualTo("FAILED");
+    InquiryAnalysis failed = analyses.findByInquiry_IdAndVersion(base.id, 1).orElseThrow();
+    assertThat(failed.status).isEqualTo("FAILED");
+    assertThat(failed.errorMessage).isEqualTo("AI_INVALID_RESPONSE");
+    assertThat(failed.priority).isNull(); // EN: invalid value is never persisted. 中文：非法值绝不落库。
+  }
+
+  @Test
+  @DisplayName("RULE_BASED response with non-null priority fails and leaves FAILED history")
+  void ruleBasedNonNullPriorityLeavesFailedHistory() {
+    Inquiry base = seed("REFUND", "MEDIUM", "AI", "AI");
+    handler.defaultResponse = ok(ruleJson("REFUND", "MEDIUM"));
+
+    ReanalyzeResponse result = service.reanalyze(base.id);
+
+    assertThat(result.analysisStatus()).isEqualTo("FAILED");
+    assertThat(result.errorMessage()).isEqualTo("AI_INVALID_RESPONSE");
+    Inquiry reloaded = inquiries.findById(base.id).orElseThrow();
+    assertThat(reloaded.currentAnalysisId).isNull();
+    assertThat(reloaded.analysisStatus).isEqualTo("FAILED");
+    InquiryAnalysis failed = analyses.findByInquiry_IdAndVersion(base.id, 1).orElseThrow();
+    assertThat(failed.status).isEqualTo("FAILED");
+    assertThat(failed.errorMessage).isEqualTo("AI_INVALID_RESPONSE");
+    assertThat(failed.priority).isNull();
   }
 
   @Test
@@ -415,7 +480,7 @@ class InquiryAnalysisHistoryIntegrationTest {
 
   @Test
   @DisplayName("RULE_BASED result never fabricates a priority and never clears an existing one")
-  void ruleBasedNeverFabricatesPriority() {
+  void ruleBasedNeverFabricatesPriority() throws Exception {
     Inquiry base = seed("REFUND", "URGENT", "AI", "AI");
     handler.defaultResponse = ok(ruleJson("REFUND"));
 
@@ -427,7 +492,17 @@ class InquiryAnalysisHistoryIntegrationTest {
     Inquiry reloaded = inquiries.findById(base.id).orElseThrow();
     assertThat(reloaded.priority).isEqualTo("URGENT");
     assertThat(reloaded.prioritySource).isEqualTo("AI");
+    String fallbackReason = "LLM is not configured";
     assertThat(analyses.findByInquiry_IdAndVersion(base.id, 1).orElseThrow().priority).isNull();
+    assertThat(analyses.findByInquiry_IdAndVersion(base.id, 1).orElseThrow().errorMessage)
+        .isEqualTo(fallbackReason);
+
+    mockMvc
+        .perform(get("/api/inquiries/{id}/analyses", base.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data[0].analysis_source").value("RULE_BASED"))
+        .andExpect(jsonPath("$.data[0].error_message").value(fallbackReason))
+        .andExpect(jsonPath("$.data[0].is_current").value(true));
   }
 
   @Test
@@ -647,9 +722,17 @@ class InquiryAnalysisHistoryIntegrationTest {
   }
 
   static String ruleJson(String category) {
+    return ruleJson(category, null);
+  }
+
+  // EN: Same safe fallback payload, with a caller-controlled priority for contract tests.
+  // 中文：同样的安全降级载荷，但允许测试指定 priority，用于校验来源/优先级契约。
+  static String ruleJson(String category, String priority) {
     return "{\"category\":\""
         + category
-        + "\",\"priority\":null,\"confidence\":0.5,\"needs_human_review\":true,"
+        + "\",\"priority\":"
+        + (priority == null ? "null" : "\"" + priority + "\"")
+        + ",\"confidence\":0.5,\"needs_human_review\":true,"
         + "\"suggested_reply\":null,\"analysis_source\":\"RULE_BASED\","
         + "\"error_message\":\"LLM is not configured\"}";
   }

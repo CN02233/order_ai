@@ -83,9 +83,9 @@ class InquiryAiIntegrationTest {
   private static final String BODY = "PRIVATE_BODY_MARKER order not shipped";
   private static final String SUBJECT = "PRIVATE_SUBJECT_MARKER";
   private static final String AI_JSON =
-      "{\"category\":\"ORDER_QUERY\",\"confidence\":0.95,\"needs_human_review\":false,"
-          + "\"suggested_reply\":\"Track your order.\",\"analysis_source\":\"AI\","
-          + "\"error_message\":null}";
+      "{\"category\":\"ORDER_QUERY\",\"priority\":\"MEDIUM\",\"confidence\":0.95,"
+          + "\"needs_human_review\":false,\"suggested_reply\":\"Track your order.\","
+          + "\"analysis_source\":\"AI\",\"error_message\":null}";
 
   private HttpServer server;
   private StubHandler handler;
