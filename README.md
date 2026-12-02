@@ -2,11 +2,17 @@
 
 The project is split into three independent applications:
 
-- `python-api/` — FastAPI inquiry analysis service, deterministic classification rules, and tests. It does not own business data.
-- `springboot-api/` — Spring Boot proxy for the business API.
-- `vue-workbench/` — Vue 2 customer support workbench.
+- `python-api/` — FastAPI inquiry-analysis and real-time AI-chat service. It calls Groq for
+  classification and streaming replies, falls back to deterministic rules for analysis, and never
+  owns or reads business data directly.
+- `springboot-api/` — Spring Boot business API plus the AI-chat orchestration layer (sessions,
+  messages, SSE relay, human handoff). It owns all business data in MySQL.
+- `vue-workbench/` — Vue 2 customer support workbench, including the customer AI-chat page and the
+  agent handoff console.
 
-Business rules are deterministic; refund requests are created for human review and never execute refunds automatically.
+Business rules are deterministic; refund requests are created for human review and never execute
+refunds automatically. The customer inquiry module is a Groq-driven multi-turn AI conversation with
+SSE streaming; the agent can take over a session and hand it back to the AI.
 
 ## Business model
 
@@ -53,12 +59,23 @@ Business demo data remains in MySQL and is managed by Java. Python API docs: `ht
 
 Spring Boot connects to the same MySQL database (`order_ai`) as the Python setup and reads connection details and the Python service address from the active `local` profile in `springboot-api/src/main/resources/application-local.yml`. The base `application.yml` activates this profile, so no command-line or IDE environment variables are required. Edit the profile YAML to change these values.
 
-For an existing database, apply the migrations in `springboot-api/src/main/resources/db/migration/` in order: `V2__add_order_created_at.sql`, `V3__order_inventory_refund_lifecycle.sql`, then `V4__inventory_ledger_and_review_audit.sql`. Each runs once.
+For an existing database, apply the migrations in `springboot-api/src/main/resources/db/migration/`
+in version order (V2 → V12), each exactly once. There is no Flyway dependency; run them with the
+MySQL client. The complete list, purpose and execution history are archived in
+`docs/DATABASE_SCHEMA_AND_MIGRATIONS.md`.
 
-- **V3** widens legacy `INT` keys to `BIGINT` (foreign keys are dropped and recreated), adds `orders.total_amount` / `stock_reserved`, backfills `order_items` price and name snapshots, adds refund `amount` / `refund_type` / `inventory_received`, and creates `refund_return_items`. Historical orders are backfilled but marked `stock_reserved = false`, so cancelling one never adds stock it never reserved.
-- **V4** adds the `stock_movements` ledger and `refund_requests.reviewed_at`.
+- **V2–V5** — legacy key widening, order/inventory/refund lifecycle, stock ledger, review audit,
+  shipment tracking and backfill (see the archive for per-file detail).
+- **V6–V8** — persist the full inquiry analysis result, separate `ai_category`, and the three-table
+  consultation model (`inquiries` current state + append-only `inquiry_analysis` /
+  `inquiry_handling_record`).
+- **V9** — allow `MANUAL_UPDATE` in the handling-record action CHECK (single atomic `ALTER TABLE`).
+- **V10** — nullable `inquiries.order_id` / `order_number` (optional order link, T8-1).
+- **V11** — relax four inquiry create fields to nullable (create-before-analysis contract).
+- **V12** — create `chat_sessions` / `chat_messages` and their indexes (T9 AI chat).
 
-New databases should use the full schema in `springboot-api/src/main/resources/schema.sql`, which already reflects all of the above.
+New databases should use the full schema in `springboot-api/src/main/resources/schema.sql`, which
+already reflects V2–V12.
 
 ```sh
 cd springboot-api
@@ -84,10 +101,13 @@ Open `http://localhost:8080`. Vue sends `/api` requests through the dev proxy to
 
 ## Database migrations
 
-`springboot-api/src/main/resources/schema.sql` is the full schema for a brand-new database. An existing
-database is upgraded by applying the files in `src/main/resources/db/migration/` in order
-(`V2` … `V5`); there is no Flyway dependency, so run them with the MySQL client. `V5` also backfills one
-parcel per order that already carried a free-text tracking number.
+`springboot-api/src/main/resources/schema.sql` is the full schema for a brand-new database (V2–V12
+already folded in). An existing database is upgraded by applying the files in
+`src/main/resources/db/migration/` in version order (`V2` … `V12`), each once; there is no Flyway
+dependency, so run them with the MySQL client. `V5` backfills one parcel per order that already
+carried a free-text tracking number; `V12` creates the AI-chat tables. The authoritative, annotated
+copy of every DDL/CUD statement and its execution history is archived in
+`docs/DATABASE_SCHEMA_AND_MIGRATIONS.md`.
 
 ## Run backend tests
 
@@ -226,6 +246,30 @@ cd python-api
 .venv/bin/python -m pytest -q
 ```
 
+## Real-time AI customer service (T9)
+
+The customer page (`/#/customer-inquiry`) is a Groq-driven multi-turn chat, not a one-shot form.
+The customer enters an email (the only identity on that page); orders for that email are loaded
+automatically and can optionally be linked to a session. Spring Boot owns the session/message state
+in `chat_sessions` / `chat_messages` and relays the Python SSE stream to the browser; the Python API
+never opens the business database — Java passes order/product snapshots as untrusted context.
+
+Session status moves `ACTIVE → WAITING_HUMAN → RESOLVED → ACTIVE`:
+a customer or agent can request human handoff (AI replies stop), an agent replies from
+`/#/agent-chat`, marks the session resolved, or resumes AI. Reaching `RESOLVED` is idempotent;
+`CLOSED` is reserved and has no API to set it. The customer UI polls message history every 5s to
+pick up human replies without WebSocket (explicitly out of scope).
+
+SSE events emitted on `POST /api/chat/sessions/{id}/messages/stream` (and `/messages/retry`):
+`status`, `delta`, `intent`, `done`, `error`. Failures return a safe error code, never a stack
+trace, and never fabricate an AI reply; retry reuses the last customer message without inserting a
+duplicate. Configure the model in `python-api/.env` (`GROQ_MODEL=openai/gpt-oss-120b`); the Java
+read timeout (20s) is longer than the Python LLM timeout (15s) so Java never times out first.
+
+Full requirement-to-implementation trace and acceptance evidence are in `docs/REQUIREMENTS.md` and
+the `outputs/T9_*.md` reports; the environment/Groq/migration/architecture notes live in
+`docs/ARCHITECTURE.md`.
+
 ## Main API endpoints
 
 Management APIs are paginated and filterable; all responses use the `{status, message, data, timestamp}` envelope.
@@ -256,6 +300,22 @@ Management APIs are paginated and filterable; all responses use the `{status, me
 - `POST /api/refund-requests/{id}/approve` / `reject` — manual decision only
 - `POST /api/refund-requests/{id}/receive` — accept returned goods; only accepted quantities re-enter stock
 - `GET /api/health`
+
+AI chat (see `docs/ARCHITECTURE.md` for request/response schemas):
+
+- `POST /api/chat/sessions` — create a session (`customer_email`, `title`, optional `order_id`)
+- `GET /api/chat/sessions?customer_email=…` — a customer's own sessions
+- `GET /api/chat/sessions/agent?status=WAITING_HUMAN` — agent queue, waiting sessions first
+- `GET /api/chat/sessions/{id}`, `GET /api/chat/sessions/{id}/messages` — detail and history
+- `PATCH /api/chat/sessions/{id}/order` — link/unlink an order
+- `POST /api/chat/sessions/{id}/messages` — persist a message without an AI call
+- `POST /api/chat/sessions/{id}/messages/stream` — **SSE**: stream a real Groq reply
+- `POST /api/chat/sessions/{id}/messages/retry` — **SSE**: retry the last failed AI reply
+- `POST /api/chat/sessions/{id}/handoff` — move to `WAITING_HUMAN` (AI stops)
+- `POST /api/chat/sessions/{id}/human-messages` — agent reply (only while `WAITING_HUMAN`)
+- `POST /api/chat/sessions/{id}/resolve` — `WAITING_HUMAN → RESOLVED` (idempotent)
+- `POST /api/chat/sessions/{id}/resume-ai` — `WAITING_HUMAN`/`RESOLVED → ACTIVE`
+- Python internal: `POST /chat/stream` — Groq streaming, consumed by Java only
 
 ## Example requests
 

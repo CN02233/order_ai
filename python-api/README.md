@@ -136,6 +136,32 @@ Fallback response example (when `GROQ_API_KEY` is not configured):
 
 Request header: you may send `X-Request-ID` (at most 64 characters, only letters, digits, `.`, `_` and `-`); an invalid or empty value is replaced with a generated UUID. The same final ID is used in the response header and in logs.
 
+### `POST /chat/stream` (T9 real-time AI chat)
+
+Streams a real Groq reply as Server-Sent Events. This endpoint is consumed by the Spring Boot chat
+service, which passes conversation context in the request; the Python service never reads the
+business database. Order/product values are untrusted display snapshots used only for the prompt.
+
+Request body:
+
+```json
+{
+  "session_id": 1,
+  "customer_email": "customer@example.com",
+  "title": "Order help",
+  "messages": [{"role": "CUSTOMER", "content": "Where is my order?"}],
+  "linked_order": null,
+  "orders": [{"order_id": 1, "order_number": "ORD-10001", "status": "SHIPPED",
+              "tracking_number": "TRACK-ABC1233", "total_amount": "25.98"}],
+  "products": []
+}
+```
+
+Response: `Content-Type: text/event-stream` with `status`, `delta`, `intent`, `done` and `error`
+events. Each event is `event: <name>\ndata: <json>\n\n`. On LLM failure an `error` event carries a
+safe code/message (never a stack trace) and no fabricated reply. `orders` is the exact context key —
+a different key silently drops real orders from the prompt.
+
 ---
 
 ## 6. Tests

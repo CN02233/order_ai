@@ -73,8 +73,8 @@ import org.springframework.web.server.ResponseStatusException;
  * concurrent requests to observe a missing row before either INSERT, making the conflict branch
  * deterministic. This is NOT a real database integration test: the unique index is only simulated.
  *
- * <p>中文：使用 JVM 内 HTTP 桩服务测试 Spring Boot -> Python 边界。不需要真实 Python 服务或外网；每个场景都在本地精确控制。
- * 有状态内存 repository mock 模拟 idempotency_key 的唯一约束，使幂等与并发测试基于类数据库的原子性，而非单线程假象。
+ * <p>中文：使用 JVM 内 HTTP 桩服务测试 Spring Boot -> Python 边界。不需要真实 Python 服务或外网；每个场景都在本地精确控制。 有状态内存
+ * repository mock 模拟 idempotency_key 的唯一约束，使幂等与并发测试基于类数据库的原子性，而非单线程假象。
  * 闸门保证两个并发请求都先查到“不存在”才放行插入，使冲突分支确定发生。这不是真实数据库集成测试：唯一索引只是被模拟。
  */
 class InquiryAiIntegrationTest {
@@ -118,8 +118,7 @@ class InquiryAiIntegrationTest {
     String baseUrl = "http://127.0.0.1:" + server.getAddress().getPort();
     setupStatefulRepo();
     service =
-        new InquiryServiceImpl(
-            repo, handlingRecords, MAPPER, RestClient.builder(), baseUrl, 3, 5);
+        new InquiryServiceImpl(repo, handlingRecords, MAPPER, RestClient.builder(), baseUrl, 3, 5);
   }
 
   /**
@@ -313,6 +312,9 @@ class InquiryAiIntegrationTest {
     // EN: A human already changed the business category; the AI snapshot stays COMPLAINT.
     // 中文：人工已将业务分类改为 ORDER_QUERY，AI 快照仍为 COMPLAINT。
     stored.category = "ORDER_QUERY";
+    // EN: The disabled seam never writes analysis_status; seed the persisted authoritative value.
+    // 中文：禁用接缝不会写 analysis_status；补上已落库的权威状态值。
+    stored.analysisStatus = "SUCCESS";
     stored.id = 42L;
     when(repo.findByIdempotencyKey("key-replay")).thenReturn(Optional.of(stored));
 
@@ -481,8 +483,7 @@ class InquiryAiIntegrationTest {
     // EN: 1s read timeout, stub sleeps 2s -> timeout is guaranteed.
     // 中文：读超时 1 秒，桩服务 sleep 2 秒，必然超时。
     service =
-        new InquiryServiceImpl(
-            repo, handlingRecords, MAPPER, RestClient.builder(), baseUrl, 3, 1);
+        new InquiryServiceImpl(repo, handlingRecords, MAPPER, RestClient.builder(), baseUrl, 3, 1);
 
     InquiryResponse result = service.create(payload(), "key-timeout");
 
@@ -677,6 +678,9 @@ class InquiryAiIntegrationTest {
     handler.response = response(200, AI_JSON);
     InquiryResponse first = service.create(payload(), "key-same");
 
+    // EN: Emulate the persisted status written by AnalysisRunService in production; this seam has
+    //     it disabled. 中文：模拟生产环境 AnalysisRunService 写入的已落库状态；该接缝中它被禁用。
+    store.get("key-same").analysisStatus = "SUCCESS";
     InquiryResponse replay = service.create(payload(), "key-same");
     assertThat(replay.inquiryId()).isEqualTo(first.inquiryId());
     assertThat(replay.replayed()).isTrue();
@@ -692,7 +696,8 @@ class InquiryAiIntegrationTest {
                 assertThat(((ResponseStatusException) e).getStatusCode())
                     .isEqualTo(HttpStatus.CONFLICT));
 
-    // EN: Nothing is overwritten: the original content stays stored, no second row, no second AI call.
+    // EN: Nothing is overwritten: the original content stays stored, no second row, no second AI
+    // call.
     // 中文：没有任何覆盖：原始内容保持不变，没有第二条记录，也没有第二次 AI 调用。
     Inquiry stored = store.get("key-same");
     assertThat(stored.customerEmail).isEqualTo(EMAIL);
@@ -751,16 +756,11 @@ class InquiryAiIntegrationTest {
   void legacyRowIsValidatedFromPersistedFields() {
     Inquiry legacy =
         new Inquiry(
-            "key-legacy-replay",
-            EMAIL,
-            SUBJECT,
-            BODY,
-            "OTHER",
-            0.6,
-            true,
-            "reply",
-            "RULE_BASED");
+            "key-legacy-replay", EMAIL, SUBJECT, BODY, "OTHER", 0.6, true, "reply", "RULE_BASED");
     legacy.id = 77L;
+    // EN: A legacy row with a persisted status must replay that exact value, not an inference.
+    // 中文：带已落库状态的历史行必须按原值重放，不做任何推导。
+    legacy.analysisStatus = "SUCCESS";
     store.put(legacy.idempotencyKey, legacy);
 
     InquiryResponse replay = service.create(payload(), "key-legacy-replay");
@@ -830,10 +830,12 @@ class InquiryAiIntegrationTest {
     assertThat(handler.callCount.get()).isEqualTo(1); // EN: no duplicate AI call. 中文：无重复 AI 调用。
     assertThat(results.stream().filter(r -> !r.replayed()).count()).isEqualTo(1);
     assertThat(results.stream().filter(r -> r.replayed()).count()).isEqualTo(1);
-    // EN: The replay may happen before the winner's analysis is written, so PENDING is acceptable.
-    // 中文：重放可能发生在获胜者写入分析结果之前，因此 PENDING 也是正常响应。
-    assertThat(results)
-        .allSatisfy(r -> assertThat(r.analysisStatus()).isIn("SUCCESS", "PENDING"));
+    // EN: The disabled seam never persists analysis_status, so the racer may legitimately see
+    //     SUCCESS (seeded by the test) or NULL (no persisted value). NULL is never inferred into
+    //     PENDING; the production PROCESSING value is covered by the verbatim-status test below.
+    // 中文：禁用接缝不写 analysis_status，因此并发方可能看到 SUCCESS（测试已补值）或 NULL（没有落库值）。
+    //     NULL 绝不会被推导成 PENDING；生产环境的 PROCESSING 值由下方的原样状态测试覆盖。
+    assertThat(results).allSatisfy(r -> assertThat(r.analysisStatus()).isIn("SUCCESS", null));
   }
 
   @Test
@@ -847,8 +849,7 @@ class InquiryAiIntegrationTest {
     CountDownLatch start = new CountDownLatch(1);
     CountDownLatch done = new CountDownLatch(threads);
     Map<String, String> changed =
-        Map.of(
-            "customer_email", "another@example.com", "subject", SUBJECT, "body", BODY);
+        Map.of("customer_email", "another@example.com", "subject", SUBJECT, "body", BODY);
     List<Map<String, String>> requests = List.of(payload(), changed);
     List<InquiryResponse> results = new CopyOnWriteArrayList<>();
     List<Throwable> errors = new CopyOnWriteArrayList<>();
@@ -887,7 +888,7 @@ class InquiryAiIntegrationTest {
 
   @Test
   @DisplayName(
-      "Analysis failure replay: no retry, no duplicate row; PENDING/FAILED split is a T2 dependency")
+      "Failed replay reads the persisted analysis_status and never retries or duplicates the row")
   void failedAnalysisReplayDoesNotRetry() {
     handler.response = response(500, "{\"detail\":\"boom\"}");
 
@@ -896,20 +897,63 @@ class InquiryAiIntegrationTest {
     assertThat(first.analysisError()).isEqualTo("AI_HTTP_ERROR");
     assertThat(first.category()).isNull();
 
+    // EN: This legacy seam has a disabled AnalysisRunService, so it writes no history and no
+    //     analysis_status. Seed the persisted column exactly as V8 + AnalysisRunService do in
+    //     production to exercise replayResponse's authoritative status read. The safe error code
+    //     is asserted by InquiryAnalysisHistoryIntegrationTest on a real database with history.
+    // 中文：该旧接缝使用禁用的 AnalysisRunService，不写历史也不写 analysis_status。按生产环境 V8 +
+    //     AnalysisRunService 的行为补上已落库状态，用于验证 replayResponse 读取权威状态。安全错误码由
+    //     InquiryAnalysisHistoryIntegrationTest 在真实数据库+历史上验证。
+    store.get("key-failed-replay").analysisStatus = "FAILED";
+
     InquiryResponse second = service.create(payload(), "key-failed-replay");
 
-    // EN: T1 has no analysis_status column: a replay of a FAILED row can only be reported as
-    //     PENDING. Explicit T2 dependency: persist analysis_status/analysis_error to distinguish
-    //     PENDING from FAILED and to allow a deliberate re-analysis after a transient failure.
-    // 中文：T1 没有 analysis_status 列：FAILED 记录重放时只能报告 PENDING。明确的 T2 依赖：
-    //     需要持久化 analysis_status/analysis_error，才能区分 PENDING 与 FAILED，并在瞬时故障后支持主动重分析。
     assertThat(second.replayed()).isTrue();
-    assertThat(second.analysisStatus()).isEqualTo("PENDING");
+    assertThat(second.analysisStatus()).isEqualTo("FAILED");
     assertThat(second.analysisError()).isNull();
     assertThat(second.category()).isNull();
     assertThat(handler.callCount.get()).isEqualTo(1); // EN: no second Python call. 中文：未二次调用 Python。
     assertThat(store).hasSize(1); // EN: no duplicate creation. 中文：没有重复创建。
     assertThat(savedSnapshots).hasSize(1); // EN: raw row only; no analysis write. 中文：只有原始记录。
+  }
+
+  @Test
+  @DisplayName("Replay keeps NULL analysis_status even when AI snapshot fields are persisted")
+  void nullAnalysisStatusReplayStaysNull() {
+    Inquiry stored =
+        new Inquiry(
+            "key-null-status-replay", EMAIL, SUBJECT, BODY, "REFUND", 0.9, false, "reply", "AI");
+    stored.id = 88L;
+    when(repo.findByIdempotencyKey("key-null-status-replay")).thenReturn(Optional.of(stored));
+
+    InquiryResponse replay = service.create(payload(), "key-null-status-replay");
+
+    assertThat(replay.replayed()).isTrue();
+    assertThat(replay.analysisStatus()).isNull(); // EN: no PENDING/SUCCESS inference.
+    // 中文：不推导为 PENDING/SUCCESS。
+    assertThat(replay.analysisSource()).isEqualTo("AI"); // EN: source is returned as stored only.
+    // 中文：source 仅按原值返回。
+    assertThat(replay.analysisError()).isNull();
+    assertThat(handler.callCount.get()).isZero();
+    // EN: InquiryResponse is NON_NULL: the field is omitted rather than fabricated.
+    // 中文：InquiryResponse 使用 NON_NULL：字段被省略，而不是伪造一个值。
+    assertThat(MAPPER.valueToTree(replay).has("analysis_status")).isFalse();
+  }
+
+  @Test
+  @DisplayName("Replay returns any non-NULL persisted status verbatim (PROCESSING, no AI source)")
+  void replayReturnsPersistedStatusVerbatim() {
+    Inquiry stored = new Inquiry("key-processing-replay", EMAIL, SUBJECT, BODY, null);
+    stored.analysisStatus = "PROCESSING";
+    stored.id = 89L;
+    when(repo.findByIdempotencyKey("key-processing-replay")).thenReturn(Optional.of(stored));
+
+    InquiryResponse replay = service.create(payload(), "key-processing-replay");
+
+    assertThat(replay.replayed()).isTrue();
+    assertThat(replay.analysisStatus()).isEqualTo("PROCESSING");
+    assertThat(replay.analysisError()).isNull();
+    assertThat(handler.callCount.get()).isZero();
   }
 
   @Test

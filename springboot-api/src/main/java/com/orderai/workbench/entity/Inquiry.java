@@ -18,6 +18,20 @@ public class Inquiry {
   @Column(name = "customer_email")
   public String customerEmail;
 
+  // EN: Optional link to an existing order (orders.id). A logical reference, not a JPA
+  //     association: no FK/cascade so inquiry and order lifecycles stay independent. NULL for
+  //     inquiries submitted without an order, and for all historical rows (never backfilled).
+  // 中文：可选关联到已有订单（orders.id）。逻辑引用而非 JPA 关联：不建外键/级联，使咨询与订单生命周期互不牵制。
+  //     未选择订单提交的咨询以及所有历史记录均为 NULL（不回填）。
+  @Column(name = "order_id")
+  public Long orderId;
+
+  // EN: Denormalized order number for display in list/detail without a join. Set at creation from
+  //     the linked order; NULL when unlinked or historical. 中文：反范式的订单编号，便于列表/详情无需 join 即展示。
+  //     创建时从关联订单写入；未关联或历史记录为 NULL。
+  @Column(name = "order_number", length = 64)
+  public String orderNumber;
+
   public String subject;
 
   @Column(columnDefinition = "TEXT")

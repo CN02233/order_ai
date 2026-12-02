@@ -136,6 +136,30 @@ curl http://localhost:8000/health
 
 请求头：可传入 `X-Request-ID`（最长 64 字符，仅字母/数字/`.`/`_`/`-`）；非法或为空时服务端生成 UUID。同一个最终 ID 用于响应头与日志。
 
+### `POST /chat/stream`（T9 实时 AI 客服）
+
+以 SSE 流式返回真实 Groq 回复。该接口由 Spring Boot 客服服务调用，会话上下文随请求传入；
+Python 服务从不读取业务数据库，订单/商品只作为不可信展示快照用于组织提示词。
+
+请求体：
+
+```json
+{
+  "session_id": 1,
+  "customer_email": "customer@example.com",
+  "title": "订单咨询",
+  "messages": [{"role": "CUSTOMER", "content": "Where is my order?"}],
+  "linked_order": null,
+  "orders": [{"order_id": 1, "order_number": "ORD-10001", "status": "SHIPPED",
+              "tracking_number": "TRACK-ABC1233", "total_amount": "25.98"}],
+  "products": []
+}
+```
+
+响应：`Content-Type: text/event-stream`，事件为 `status`、`delta`、`intent`、`done`、`error`，
+每个事件格式为 `event: <name>\ndata: <json>\n\n`。LLM 失败时返回 `error` 事件与固定安全码/文案
+（绝不含堆栈、绝不伪造回复）。上下文键必须精确为 `orders`，写成其他键会静默丢弃真实订单。
+
 ---
 
 ## 6. 测试

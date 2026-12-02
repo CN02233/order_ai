@@ -7,6 +7,7 @@ import com.orderai.workbench.dto.InquiryAnalysisRequest;
 import com.orderai.workbench.dto.request.InquiryHandlingUpdateRequest;
 import com.orderai.workbench.dto.request.InquiryUpdateRequest;
 import com.orderai.workbench.dto.response.AnalysisHistoryItem;
+import com.orderai.workbench.dto.response.HandlingRecordItem;
 import com.orderai.workbench.dto.response.InquiryAnalysisResponse;
 import com.orderai.workbench.dto.response.InquiryHandlingResponse;
 import com.orderai.workbench.dto.response.InquiryManagementResponse;
@@ -16,8 +17,11 @@ import com.orderai.workbench.dto.response.ReanalyzeResponse;
 import com.orderai.workbench.entity.Inquiry;
 import com.orderai.workbench.entity.InquiryAnalysis;
 import com.orderai.workbench.entity.InquiryHandlingRecord;
+import com.orderai.workbench.entity.OrderEntity;
+import com.orderai.workbench.repository.CustomerRepository;
 import com.orderai.workbench.repository.InquiryHandlingRecordRepository;
 import com.orderai.workbench.repository.InquiryRepository;
+import com.orderai.workbench.repository.OrderRepository;
 import com.orderai.workbench.service.AnalysisRunService;
 import com.orderai.workbench.service.AnalysisRunService.AnalysisAttempt;
 import com.orderai.workbench.service.InquiryService;
@@ -34,6 +38,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
@@ -48,6 +53,8 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.http.client.SimpleClientHttpRequestFactory;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.orm.ObjectOptimisticLockingFailureException;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -68,8 +75,7 @@ public class InquiryServiceImpl implements InquiryService {
 
   // EN: Fixed priority whitelist and field-source tokens. HUMAN wins over any later AI analysis.
   // 中文：固定优先级白名单与字段来源标记。HUMAN 优先级高于后续任何 AI 分析结果。
-  private static final Set<String> ALLOWED_PRIORITIES =
-      Set.of("LOW", "MEDIUM", "HIGH", "URGENT");
+  private static final Set<String> ALLOWED_PRIORITIES = Set.of("LOW", "MEDIUM", "HIGH", "URGENT");
   private static final String SOURCE_AI = "AI";
   private static final String SOURCE_HUMAN = "HUMAN";
   private static final String ACTION_MANUAL_UPDATE = "MANUAL_UPDATE";
@@ -113,6 +119,11 @@ public class InquiryServiceImpl implements InquiryService {
   private final InquiryRepository repo;
   private final InquiryHandlingRecordRepository handlingRecords;
   private final AnalysisRunService analysisRuns;
+  // EN: Optional order-link dependencies. Null only in the legacy unit-test constructors, which
+  //     never submit an order id; the Spring constructor always supplies real repositories.
+  // 中文：可选订单关联依赖。仅在旧版单测构造器中为 null（那些测试从不提交订单 id）；Spring 构造器始终注入真实 Repository。
+  private final OrderRepository orders;
+  private final CustomerRepository customers;
   private final RestClient pythonClient;
   private final ObjectMapper objectMapper;
   private final String aiBaseUrl;
@@ -134,6 +145,8 @@ public class InquiryServiceImpl implements InquiryService {
         r,
         handlingRecords,
         AnalysisRunService.disabled(),
+        null,
+        null,
         objectMapper,
         restClientBuilder,
         url,
@@ -142,7 +155,6 @@ public class InquiryServiceImpl implements InquiryService {
   }
 
   /** EN: Spring constructor with the real analysis-history service. 中文：Spring 构造器，注入真实分析历史服务。 */
-  @Autowired
   public InquiryServiceImpl(
       InquiryRepository r,
       InquiryHandlingRecordRepository handlingRecords,
@@ -152,9 +164,40 @@ public class InquiryServiceImpl implements InquiryService {
       @Value("${app.ai.base-url:http://127.0.0.1:8000}") String url,
       @Value("${app.ai.connect-timeout-seconds:3}") long connectTimeoutSeconds,
       @Value("${app.ai.read-timeout-seconds:20}") long readTimeoutSeconds) {
+    this(
+        r,
+        handlingRecords,
+        analysisRuns,
+        null,
+        null,
+        objectMapper,
+        restClientBuilder,
+        url,
+        connectTimeoutSeconds,
+        readTimeoutSeconds);
+  }
+
+  /**
+   * EN: Spring constructor with order-link repositories for optional order association (T8-1).
+   * 中文：Spring 构造器，注入订单关联所需 Repository，支持可选订单关联（T8-1）。
+   */
+  @Autowired
+  public InquiryServiceImpl(
+      InquiryRepository r,
+      InquiryHandlingRecordRepository handlingRecords,
+      AnalysisRunService analysisRuns,
+      OrderRepository orders,
+      CustomerRepository customers,
+      ObjectMapper objectMapper,
+      RestClient.Builder restClientBuilder,
+      @Value("${app.ai.base-url:http://127.0.0.1:8000}") String url,
+      @Value("${app.ai.connect-timeout-seconds:3}") long connectTimeoutSeconds,
+      @Value("${app.ai.read-timeout-seconds:20}") long readTimeoutSeconds) {
     repo = r;
     this.handlingRecords = handlingRecords;
     this.analysisRuns = analysisRuns;
+    this.orders = orders;
+    this.customers = customers;
     this.objectMapper = objectMapper;
     this.aiBaseUrl = url.replaceAll("/+$", "");
     this.connectTimeout = Duration.ofSeconds(connectTimeoutSeconds);
@@ -190,13 +233,12 @@ public class InquiryServiceImpl implements InquiryService {
    * already persisted customer_email/subject/body, so T1 needs no V8 migration. Those values are
    * never changed after creation (the update path only edits `category`).
    *
-   * 中文：可靠地创建咨询。顺序：校验 -> 计算指纹 -> 落库原始咨询 -> 调 Python -> 回填分析结果。此处刻意不加 @Transactional：
-   * 每次 repository 调用各自在短事务中提交，远程 HTTP 调用绝不持有数据库事务。原始咨询在调用 Python 之前就已提交，
-   * AI 失败时绝不回滚。幂等依赖 inquiries.idempotency_key 的唯一约束（数据库级、原子）。只有当 SHA-256
-   * 请求指纹一致时才重放；同一 Key 携带不同内容是 409 Conflict。
+   * <p>中文：可靠地创建咨询。顺序：校验 -> 计算指纹 -> 落库原始咨询 -> 调 Python -> 回填分析结果。此处刻意不加 @Transactional： 每次
+   * repository 调用各自在短事务中提交，远程 HTTP 调用绝不持有数据库事务。原始咨询在调用 Python 之前就已提交， AI 失败时绝不回滚。幂等依赖
+   * inquiries.idempotency_key 的唯一约束（数据库级、原子）。只有当 SHA-256 请求指纹一致时才重放；同一 Key 携带不同内容是 409 Conflict。
    *
-   * <p>指纹不新增数据库列：它由已落库的 customer_email/subject/body 确定性计算得出，因此 T1 无需 V8
-   * 迁移；这三个字段创建后不会被修改（更新接口只改 `category`）。
+   * <p>指纹不新增数据库列：它由已落库的 customer_email/subject/body 确定性计算得出，因此 T1 无需 V8 迁移；这三个字段创建后不会被修改（更新接口只改
+   * `category`）。
    */
   public InquiryResponse create(Map<String, String> p, String key) {
     // Step 1: parameter validation. The key defines idempotency scope and must be usable.
@@ -210,9 +252,18 @@ public class InquiryServiceImpl implements InquiryService {
     String email = p.get("customer_email");
     String subject = p.getOrDefault("subject", "");
     String body = p.get("body");
-    String fingerprint = requestFingerprint(email, subject, body);
+    String rawOrderId = p.get("order_id");
+    // EN: Resolve the order id to a stable string for the fingerprint without touching the DB, so
+    //     replay verification works even if the linked order was later removed. DB validation
+    //     happens only on the real-create path below.
+    // 中文：指纹使用稳定的订单 id 字符串（不查库），这样即使关联订单后来被删除，重放校验仍可进行。数据库校验只在下方真正新建时执行。
+    String orderIdForFingerprint =
+        rawOrderId == null || rawOrderId.isBlank() ? null : rawOrderId.trim();
+    String fingerprint =
+        requestFingerprint(email, subject, body, parseOrderIdOrNull(orderIdForFingerprint));
 
-    // Step 2: fast-path replay. An existing key never calls Python again, but its content must match.
+    // Step 2: fast-path replay. An existing key never calls Python again, but its content must
+    // match.
     Optional<Inquiry> old = repo.findByIdempotencyKey(key);
     if (old.isPresent()) {
       Inquiry existing = old.get();
@@ -221,11 +272,35 @@ public class InquiryServiceImpl implements InquiryService {
       return replayResponse(existing);
     }
 
-    // Step 3: persist the raw inquiry FIRST, with all AI fields left null. Own transaction.
+    // Step 3: validate the optional order link, then persist the raw inquiry FIRST, with all AI
+    //         fields left null. Own transaction.
+    // EN: Only newly created rows get the initial business status PENDING. Historical rows keep
+    // their NULL status and changeStatus still rejects them; no legacy inference is introduced.
+    // 中文：仅新建行初始化业务状态为 PENDING。历史记录保持 NULL，changeStatus 仍拒绝流转，不引入历史推断。
+    OrderLink orderLink = resolveOrderLink(email, rawOrderId);
+    Inquiry created = new Inquiry(key, email, subject, body, null);
+    created.status = STATUS_PENDING;
+    if (orderLink != null) {
+      created.orderId = orderLink.orderId();
+      created.orderNumber = orderLink.orderNumber();
+    }
     Inquiry original;
     try {
-      original = repo.saveAndFlush(new Inquiry(key, email, subject, body, null));
-    } catch (DataIntegrityViolationException duplicate) {
+      original = repo.saveAndFlush(created);
+    } catch (DataIntegrityViolationException insertFailure) {
+      // EN: Only an idempotency-key collision is replayable. Other integrity failures (for example
+      //     an upgraded DB whose category column is still NOT NULL) must not be mislabeled as a
+      //     concurrent creation or silently replayed.
+      // 中文：只有幂等键冲突才允许重放。其他完整性错误（例如升级库的 category 仍是 NOT NULL）不能被误报为并发创建，
+      //     也不能被静默重放。
+      if (!isIdempotencyConflict(insertFailure)) {
+        Throwable root = insertFailure.getMostSpecificCause();
+        log.error(
+            "Inquiry insert rejected by a non-idempotency constraint; cause={}",
+            root == null ? "unknown" : root.getClass().getSimpleName());
+        throw new ResponseStatusException(
+            HttpStatus.BAD_REQUEST, "Inquiry violates a database constraint");
+      }
       // EN: Concurrent request won the unique-key race. A replay is only safe when the winner's
       // stored content matches this request; otherwise the key was reused for a different inquiry.
       // 中文：并发请求抢到了唯一键。只有获胜者落库内容与当前请求一致时才可重放；否则这个 Key 被用于不同咨询。
@@ -248,7 +323,8 @@ public class InquiryServiceImpl implements InquiryService {
     // 无论分析成功或失败，原始咨询都已提交且不会回滚。
     AnalysisExecution execution = executeAnalysis(original, email, subject, body);
     if (execution.failureCode() != null) {
-      log.warn("Inquiry analysis failed: inquiryId={} code={}", original.id, execution.failureCode());
+      log.warn(
+          "Inquiry analysis failed: inquiryId={} code={}", original.id, execution.failureCode());
       return failedResponse(original.id, execution.failureCode());
     }
     Inquiry updated = repo.findById(original.id).orElse(original);
@@ -290,9 +366,8 @@ public class InquiryServiceImpl implements InquiryService {
    * disabled (legacy unit tests) it reproduces the original behavior exactly: direct call, apply to
    * the inquiry row and save, no history table writes.
    *
-   * <p>中文：首次分析与重新分析共用的唯一分析流水线。启用历史服务时：在短加锁事务中创建 PROCESSING 尝试，不持有事务地调用
-   * Python，再在第二个短加锁事务中定稿 SUCCESS/FAILED。禁用时（旧单元测试）完全复现原行为：直接调用、写入咨询行并保存、
-   * 不写历史表。
+   * <p>中文：首次分析与重新分析共用的唯一分析流水线。启用历史服务时：在短加锁事务中创建 PROCESSING 尝试，不持有事务地调用 Python，再在第二个短加锁事务中定稿
+   * SUCCESS/FAILED。禁用时（旧单元测试）完全复现原行为：直接调用、写入咨询行并保存、 不写历史表。
    */
   private AnalysisExecution executeAnalysis(
       Inquiry inquiry, String email, String subject, String body) {
@@ -307,16 +382,15 @@ public class InquiryServiceImpl implements InquiryService {
     } catch (ResponseStatusException failure) {
       String code = classifyAnalysisFailure(failure);
       InquiryAnalysis row = analysisRuns.completeFailure(inquiry.id, attempt, code);
-      return AnalysisExecution.failure(
-          code, attempt.analysisId(), attempt.version(), row);
+      return AnalysisExecution.failure(code, attempt.analysisId(), attempt.version(), row);
     }
 
     try {
       InquiryAnalysis row = analysisRuns.completeSuccess(inquiry.id, attempt, analysis);
-      return AnalysisExecution.success(
-          analysis, attempt.analysisId(), attempt.version(), row);
+      return AnalysisExecution.success(analysis, attempt.analysisId(), attempt.version(), row);
     } catch (RuntimeException dbFailure) {
-      // EN: A DB failure finalizing the result must not leave a half-success row. completeSuccess is
+      // EN: A DB failure finalizing the result must not leave a half-success row. completeSuccess
+      // is
       // one transaction, so it rolled itself back; mark the attempt FAILED in a fresh transaction.
       // 中文：定稿结果时的数据库故障不能留下半成功记录。completeSuccess 是单事务，已经自我回滚；在新事务中把尝试标记为 FAILED。
       log.error(
@@ -346,8 +420,7 @@ public class InquiryServiceImpl implements InquiryService {
     }
   }
 
-  private InquiryAnalysisResponse analyzeAndValidate(
-      String email, String subject, String body) {
+  private InquiryAnalysisResponse analyzeAndValidate(String email, String subject, String body) {
     InquiryAnalysisRequest request = new InquiryAnalysisRequest(email, subject, body);
     // EN: Log only presence/length. Never log the email, subject or body values.
     // 中文：只记录是否存在与长度，绝不记录邮箱、主题或正文内容。
@@ -433,15 +506,105 @@ public class InquiryServiceImpl implements InquiryService {
   }
 
   /**
+   * EN: Read-only paged human operation history. 404 for a missing inquiry; the page itself is
+   * ordered by (createdAt, id) via the repository method name so paging never duplicates or skips
+   * rows. Snapshots are parsed to JSON objects with a safe fallback for malformed legacy data.
+   *
+   * <p>中文：只读分页人工操作历史。咨询不存在返回 404；分页顺序由 Repository 方法名固定为 (createdAt, id)， 避免翻页重复或遗漏。快照解析为 JSON
+   * 对象，损坏的历史数据安全降级。
+   */
+  @Override
+  @Transactional(readOnly = true)
+  public Page<HandlingRecordItem> listHandlingRecords(long id, Pageable pageable) {
+    loadInquiry(id); // EN: 404 guard. 中文：不存在则返回 404。
+    return handlingRecords
+        .findByInquiry_IdOrderByCreatedAtAscIdAsc(id, pageable)
+        .map(
+            row ->
+                new HandlingRecordItem(
+                    row.id,
+                    id,
+                    row.operatorId,
+                    row.actionType,
+                    parseSnapshot(row.oldValue),
+                    parseSnapshot(row.newValue),
+                    row.note,
+                    row.createdAt));
+  }
+
+  /**
+   * EN: Parse a stored JSON snapshot into a JsonNode, preserving every field (including unknown
+   * ones). Blank or malformed legacy values degrade to null — never a thrown exception, never a
+   * leaked stack trace into the API response.
+   *
+   * <p>中文：把存储的 JSON 快照解析为 JsonNode，保留所有字段（含未知字段）。空白或损坏的历史值安全降级为 null—— 绝不抛异常，也绝不把堆栈泄漏到接口响应。
+   */
+  private JsonNode parseSnapshot(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    try {
+      JsonNode parsed = objectMapper.readTree(raw);
+      return parsed != null && !parsed.isNull() ? parsed : null;
+    } catch (JsonProcessingException malformed) {
+      // EN: Safe degradation; log a fixed reason only, never the raw value (may hold customer
+      // data).
+      // 中文：安全降级；只记录固定原因，绝不记录原始值（可能含客户数据）。
+      log.warn("Ignoring malformed handling-history snapshot JSON");
+      return null;
+    }
+  }
+
+  /**
+   * EN: Restricted deletion (strategy B). Holds one transaction from locking the parent row
+   * (PESSIMISTIC_WRITE, the same lock AnalysisRunService uses) through the history checks and the
+   * delete, so no history can be inserted between "checked empty" and "deleted". PROCESSING wins
+   * over the other guards. Raw DB exceptions are NOT caught here: the transaction stays
+   * rollback-only and the HTTP layer translates them outside this boundary.
+   *
+   * <p>中文：限制删除（方案 B）。从锁定父行（PESSIMISTIC_WRITE，与 AnalysisRunService 同一把锁）到历史检查再到删除，
+   * 全程处于同一事务，因此“检查为空”与“删除”之间不可能插入历史。PROCESSING 优先于其他守卫。此处不捕获原始数据库异常：事务保持回滚状态，由 HTTP 层在事务边界之外完成转换。
+   */
+  @Override
+  @Transactional
+  public void delete(long id) {
+    Inquiry inquiry =
+        repo.findByIdForUpdate(id)
+            .orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Inquiry not found"));
+
+    if (analysisRuns.hasProcessing(id)) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "INQUIRY_ANALYSIS_IN_PROGRESS");
+    }
+    boolean hasAnalysis = analysisRuns.hasHistory(id);
+    boolean hasHandling = handlingRecords.existsByInquiry_Id(id);
+    if (hasAnalysis && hasHandling) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "INQUIRY_HAS_HISTORY");
+    }
+    if (hasAnalysis) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "INQUIRY_HAS_ANALYSIS_HISTORY");
+    }
+    if (hasHandling) {
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "INQUIRY_HAS_HANDLING_HISTORY");
+    }
+
+    // EN: delete(entity) keeps the @Version WHERE guard; flush makes constraint/version failures
+    //     surface inside this method rather than at commit, so the HTTP layer can translate them.
+    // 中文：delete(entity) 保留 @Version 的 WHERE 守卫；flush 让约束/版本异常在本方法内暴露，而非延迟到提交阶段，便于 HTTP 层转换。
+    repo.delete(inquiry);
+    repo.flush();
+  }
+
+  /**
    * EN: Move an inquiry to a new status. Validation order: load (404) -> current status initialized
    * (409) -> target is a known status (400) -> same status is a no-op (200) -> transition allowed
    * (409). State update and handling history share ONE transaction: a failed flush rolls both back.
    * The {@code @Version} field on Inquiry supplies the optimistic lock; saveAndFlush forces the
    * version check inside this transaction so a stale writer gets 409, never a silent overwrite.
    *
-   * <p>中文：推进咨询状态。校验顺序：加载（404）-> 当前状态已初始化（409）-> 目标状态合法（400）-> 同状态无操作（200）
-   * -> 转换允许（409）。状态更新与处理历史共用同一事务：flush 失败时两者一起回滚。Inquiry 上的 {@code @Version}
-   * 提供乐观锁；saveAndFlush 让版本检查在当前事务内发生，过期写入得到 409，绝不静默覆盖。
+   * <p>中文：推进咨询状态。校验顺序：加载（404）-> 当前状态已初始化（409）-> 目标状态合法（400）-> 同状态无操作（200） ->
+   * 转换允许（409）。状态更新与处理历史共用同一事务：flush 失败时两者一起回滚。Inquiry 上的 {@code @Version} 提供乐观锁；saveAndFlush
+   * 让版本检查在当前事务内发生，过期写入得到 409，绝不静默覆盖。
    */
   @Override
   @Transactional
@@ -455,8 +618,7 @@ public class InquiryServiceImpl implements InquiryService {
     // Step 2: historical rows have no status. Never guess PENDING for them.
     String previousStatus = inquiry.status;
     if (previousStatus == null || previousStatus.isBlank()) {
-      throw new ResponseStatusException(
-          HttpStatus.CONFLICT, "Inquiry status is not initialized");
+      throw new ResponseStatusException(HttpStatus.CONFLICT, "Inquiry status is not initialized");
     }
 
     // Step 3: the target must be one of the five defined statuses.
@@ -521,8 +683,7 @@ public class InquiryServiceImpl implements InquiryService {
         previousStatus,
         targetStatus,
         actionTypeFor(previousStatus, targetStatus));
-    return new InquiryStatusResponse(
-        saved.id, previousStatus, targetStatus, saved.updatedAt);
+    return new InquiryStatusResponse(saved.id, previousStatus, targetStatus, saved.updatedAt);
   }
 
   /**
@@ -532,9 +693,8 @@ public class InquiryServiceImpl implements InquiryService {
    * all stay untouched. State, source markers and history share one transaction through
    * flushWithHistory.
    *
-   * <p>中文：应用人工部分更新。所有校验先于写库；只有真实变化的业务字段进入 JSON 快照。任何真实字段变化
-   * （分类、优先级、处理人、备注）都会刷新 handled_at；无变化时直接返回，handled_at、version 与历史都不动。
-   * 状态、来源标记与历史由 flushWithHistory 在同一事务中提交。
+   * <p>中文：应用人工部分更新。所有校验先于写库；只有真实变化的业务字段进入 JSON 快照。任何真实字段变化 （分类、优先级、处理人、备注）都会刷新
+   * handled_at；无变化时直接返回，handled_at、version 与历史都不动。 状态、来源标记与历史由 flushWithHistory 在同一事务中提交。
    */
   @Override
   @Transactional
@@ -602,11 +762,12 @@ public class InquiryServiceImpl implements InquiryService {
 
   /**
    * EN: Legacy PUT compatibility. customer_email/subject/body keep their old behavior and are NOT
-   * copied into handling history; a category edit, however, must set HUMAN source, leave history and
-   * refresh handled_at just like the new endpoint. The controller no longer mutates the entity itself.
+   * copied into handling history; a category edit, however, must set HUMAN source, leave history
+   * and refresh handled_at just like the new endpoint. The controller no longer mutates the entity
+   * itself.
    *
-   * <p>中文：兼容旧 PUT。customer_email/subject/body 保持旧行为且不写入处理历史；但分类修改必须和新接口一样
-   * 设置 HUMAN 来源、留下历史并刷新 handled_at。Controller 不再直接修改实体。
+   * <p>中文：兼容旧 PUT。customer_email/subject/body 保持旧行为且不写入处理历史；但分类修改必须和新接口一样 设置 HUMAN 来源、留下历史并刷新
+   * handled_at。Controller 不再直接修改实体。
    */
   @Override
   @Transactional
@@ -659,16 +820,14 @@ public class InquiryServiceImpl implements InquiryService {
 
   private Inquiry loadInquiry(long id) {
     return repo.findById(id)
-        .orElseThrow(
-            () -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Inquiry not found"));
+        .orElseThrow(() -> new ResponseStatusException(HttpStatus.NOT_FOUND, "Inquiry not found"));
   }
 
   /**
    * EN: One transaction boundary for every manual write. saveAndFlush forces the optimistic-lock
    * check before history insert; a history failure therefore rolls back the inquiry fields too.
    *
-   * <p>中文：所有人工写入共用这一事务边界。saveAndFlush 让乐观锁检查先于历史插入发生，因此历史写入失败会一并回滚
-   * 咨询字段。
+   * <p>中文：所有人工写入共用这一事务边界。saveAndFlush 让乐观锁检查先于历史插入发生，因此历史写入失败会一并回滚 咨询字段。
    */
   private Inquiry flushWithHistory(
       Inquiry inquiry,
@@ -713,8 +872,7 @@ public class InquiryServiceImpl implements InquiryService {
       return null;
     }
     if (trimmed.length() > maxLength) {
-      throw new ResponseStatusException(
-          HttpStatus.BAD_REQUEST, "Field " + field + " is too long");
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Field " + field + " is too long");
     }
     return trimmed;
   }
@@ -779,31 +937,62 @@ public class InquiryServiceImpl implements InquiryService {
     return "STATUS_CHANGE";
   }
 
-  /** EN: JSON snapshot of a status value for old_value/new_value. 中文：状态值的 JSON 快照，用于 old_value/new_value。 */
+  /**
+   * EN: JSON snapshot of a status value for old_value/new_value. 中文：状态值的 JSON 快照，用于
+   * old_value/new_value。
+   */
   private String statusJson(String status) {
     try {
       return objectMapper.writeValueAsString(Map.of("status", status));
     } catch (JsonProcessingException e) {
-      // EN: A String value cannot fail JSON serialization; this only satisfies checked-exception syntax.
+      // EN: A String value cannot fail JSON serialization; this only satisfies checked-exception
+      // syntax.
       // 中文：String 值的 JSON 序列化不会失败；此处仅为满足受检异常语法。
       throw new IllegalStateException("Cannot serialize status value", e);
     }
   }
 
+  // EN: Recognize ONLY an idempotency-key collision as a replayable insert failure. MySQL reports
+  //     "Duplicate entry ... for key 'inquiries.idempotency_key'"; H2 puts IDEMPOTENCY_KEY in the
+  //     constraint name. Other integrity failures are real client/server errors, not concurrency.
+  // 中文：只把幂等键冲突识别为可重放的插入失败。MySQL 报 "Duplicate entry ... for key 'inquiries.idempotency_key'"；
+  //     H2 会把 IDEMPOTENCY_KEY 放进约束名。其他完整性错误是真实的请求/服务端错误，不应当成并发。
+  private static boolean isIdempotencyConflict(DataIntegrityViolationException failure) {
+    Throwable root = failure.getMostSpecificCause();
+    String message = root == null ? null : root.getMessage();
+    if (message == null || message.isBlank()) {
+      return false;
+    }
+    String normalized = message.toLowerCase(Locale.ROOT);
+    return normalized.contains("duplicate entry")
+        || normalized.contains("duplicate key")
+        || normalized.contains("idempotency_key")
+        || normalized.contains("unique constraint")
+        || normalized.contains("unique index");
+  }
+
   /**
    * EN: SHA-256 over a canonical, length-prefixed encoding of the three request fields. Each field
    * is written as: UTF-8 field name, ':', byte length (or -1 for null), ':', raw UTF-8 bytes, '\n'.
-   * Length prefixes make boundaries unambiguous: ("a","bc","d") and ("ab","c","d") hash differently,
-   * unlike naive concatenation. null and "" are also distinct values.
-   * 中文：对三个请求字段的规范化长度前缀编码计算 SHA-256。每个字段写成：UTF-8 字段名、':'、字节长度（null 记为
-   * -1）、':'、原始 UTF-8 字节、'\n'。长度前缀消除字段边界歧义：("a","bc","d") 与 ("ab","c","d")
-   * 的摘要不同，简单字符串拼接则会碰撞；null 与 "" 同样可区分。
+   * Length prefixes make boundaries unambiguous: ("a","bc","d") and ("ab","c","d") hash
+   * differently, unlike naive concatenation. null and "" are also distinct values.
+   * 中文：对三个请求字段的规范化长度前缀编码计算 SHA-256。每个字段写成：UTF-8 字段名、':'、字节长度（null 记为 -1）、':'、原始 UTF-8
+   * 字节、'\n'。长度前缀消除字段边界歧义：("a","bc","d") 与 ("ab","c","d") 的摘要不同，简单字符串拼接则会碰撞；null 与 "" 同样可区分。
    */
   private static String requestFingerprint(String email, String subject, String body) {
+    return requestFingerprint(email, subject, body, null);
+  }
+
+  // EN: Optional order id is part of the request content (T8-1): the same key with a different
+  //     order link is a different request and must not replay. Null/none is a stable field value.
+  // 中文：可选订单 id 属于请求内容（T8-1）：同一 Key 携带不同订单关联视为不同请求，不得重放。null/未关联是稳定的字段值。
+  private static String requestFingerprint(
+      String email, String subject, String body, Long orderId) {
     ByteArrayOutputStream canonical = new ByteArrayOutputStream();
     writeFingerprintField(canonical, "customer_email", email);
     writeFingerprintField(canonical, "subject", subject);
     writeFingerprintField(canonical, "body", body);
+    writeFingerprintField(canonical, "order_id", orderId == null ? null : Long.toString(orderId));
     try {
       byte[] digest = MessageDigest.getInstance("SHA-256").digest(canonical.toByteArray());
       return HexFormat.of().formatHex(digest);
@@ -814,8 +1003,7 @@ public class InquiryServiceImpl implements InquiryService {
     }
   }
 
-  private static void writeFingerprintField(
-      ByteArrayOutputStream out, String name, String value) {
+  private static void writeFingerprintField(ByteArrayOutputStream out, String name, String value) {
     byte[] nameBytes = name.getBytes(StandardCharsets.UTF_8);
     byte[] valueBytes = value == null ? null : value.getBytes(StandardCharsets.UTF_8);
     out.writeBytes(nameBytes);
@@ -831,15 +1019,74 @@ public class InquiryServiceImpl implements InquiryService {
   }
 
   /**
+   * EN: Resolve and validate the optional order link (T8-1). Returns null when no order id was
+   * supplied. When supplied: must be a positive numeric id of an existing order, and - using the
+   * project's only customer-identity mechanism (the submitted email) - that order must belong to
+   * the same customer (customer.email -> customer.id -> order.customer_id). Rejects with 400 for a
+   * malformed id or a missing/foreign order. No auth is invented; this reuses the existing mapping.
+   * 中文：解析并校验可选订单关联（T8-1）。未提供订单 id 时返回 null。提供时：必须是已存在订单的正数字 id，且
+   * 借助项目唯一的客户身份机制（提交的邮箱）确认该订单属于同一客户（customer.email -> customer.id -> order.customer_id）。 id
+   * 格式错误、订单不存在或不属于该客户均以 400 拒绝。不新增认证，复用现有映射关系。
+   */
+  private OrderLink resolveOrderLink(String email, String rawOrderId) {
+    if (rawOrderId == null || rawOrderId.isBlank()) {
+      return null;
+    }
+    if (orders == null || customers == null) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "Order link is not available in this context");
+    }
+    long orderId;
+    try {
+      orderId = Long.parseLong(rawOrderId.trim());
+    } catch (NumberFormatException badId) {
+      throw new ResponseStatusException(HttpStatus.BAD_REQUEST, "Invalid order id");
+    }
+    OrderEntity order =
+        orders
+            .findById(orderId)
+            .orElseThrow(
+                () -> new ResponseStatusException(HttpStatus.BAD_REQUEST, "Order not found"));
+    // EN: Keep the check strict: a customer that cannot be resolved cannot own any order.
+    // 中文：严格校验：无法解析出的客户不能拥有任何订单。
+    Long customerId =
+        customers
+            .findByEmailIgnoreCase(email == null ? "" : email.trim())
+            .map(c -> c.id)
+            .orElse(null);
+    if (customerId == null || !customerId.equals(order.customerId)) {
+      throw new ResponseStatusException(
+          HttpStatus.BAD_REQUEST, "Order does not belong to this customer");
+    }
+    return new OrderLink(order.id, order.orderNumber);
+  }
+
+  private record OrderLink(Long orderId, String orderNumber) {}
+
+  // EN: Parse for fingerprint normalization only. Malformed ids map to null here so replay stays
+  //     deterministic; the real-create path rejects them via resolveOrderLink with a clear 400.
+  // 中文：仅用于指纹归一化。格式错误的 id 在此映射为 null 以保持重放确定性；真正新建时由 resolveOrderLink 明确返回 400 拒绝。
+  private static Long parseOrderIdOrNull(String raw) {
+    if (raw == null || raw.isBlank()) {
+      return null;
+    }
+    try {
+      return Long.parseLong(raw.trim());
+    } catch (NumberFormatException ignored) {
+      return null;
+    }
+  }
+
+  /**
    * EN: Reject a reused key whose stored request content differs. The stored row is the source of
    * truth because email/subject/body are immutable after creation, so no extra fingerprint column
-   * is needed. Logs carry only the inquiry id and a fixed reason; no customer data is logged.
-   * 中文：拒绝 Key 相同但请求内容不同的情况。由于邮箱/主题/正文创建后不可变，已落库记录即为可信来源，
-   * 无需额外指纹列。日志只记录咨询 id 与固定原因，绝不记录客户信息。
+   * is needed. Logs carry only the inquiry id and a fixed reason; no customer data is logged. 中文：拒绝
+   * Key 相同但请求内容不同的情况。由于邮箱/主题/正文创建后不可变，已落库记录即为可信来源， 无需额外指纹列。日志只记录咨询 id 与固定原因，绝不记录客户信息。
    */
   private static void verifySameRequest(Inquiry existing, String fingerprint) {
     String storedFingerprint =
-        requestFingerprint(existing.customerEmail, existing.subject, existing.body);
+        requestFingerprint(
+            existing.customerEmail, existing.subject, existing.body, existing.orderId);
     if (!fingerprint.equals(storedFingerprint)) {
       throw new ResponseStatusException(HttpStatus.CONFLICT, CONTENT_MISMATCH_REASON);
     }
@@ -883,12 +1130,16 @@ public class InquiryServiceImpl implements InquiryService {
   }
 
   private InquiryResponse replayResponse(Inquiry inquiry) {
-    // EN: analysis_status is derived from the persisted snapshot: a row with analysis_source is a
-    // completed analysis; a row without it is still pending/failed (T1 cannot tell them apart
-    // without a persisted status column -> T2 dependency). Never fabricate analysis values.
-    // 中文：analysis_status 由持久化快照派生：有 analysis_source 即为分析完成；无则为处理中/失败（T1 无状态列，
-    // 无法区分二者 -> T2 依赖）。绝不伪造分析值。
-    String status = inquiry.analysisSource == null ? "PENDING" : "SUCCESS";
+    // EN: A replay describes the persisted inquiry, not a new analysis attempt. analysis_status is
+    //     the authoritative newest-attempt state: a NULL stays NULL and is never inferred from
+    //     analysis_source. Legacy rows have no guessable outcome; no backfill is performed here.
+    // 中文：重放表达已持久化的咨询状态，而不是一次新的分析尝试。analysis_status 是最新尝试状态的权威来源：
+    //     NULL 就返回 NULL，绝不根据 analysis_source 推导。历史行没有可推断的结果，此处也不做回填。
+    String status = inquiry.analysisStatus;
+    // EN: A FAILED replay carries the persisted safe code from the newest failed history row; no
+    //     raw exception text, customer content or model output is ever reconstructed here.
+    // 中文：FAILED 重放从最新失败历史行取回已持久化的安全错误码；绝不在此拼造原始异常、客户内容或模型输出。
+    String error = "FAILED".equals(status) ? analysisRuns.latestFailureCode(inquiry.id) : null;
     return new InquiryResponse(
         inquiry.id,
         inquiry.category,
@@ -898,7 +1149,7 @@ public class InquiryServiceImpl implements InquiryService {
         inquiry.suggestedReply,
         inquiry.analysisSource,
         status,
-        null,
+        error,
         true);
   }
 
@@ -932,11 +1183,11 @@ public class InquiryServiceImpl implements InquiryService {
   /**
    * EN: Validate every required analysis field and the source/priority contract. A missing value is
    * distinguished from a valid one through nullable Double/Boolean in the DTO; an invalid response
-   * is rejected so NO analysis field is written (the raw inquiry is already committed and kept).
-   * A RULE_BASED error_message is a safe fallback reason persisted only in analysis history, never
+   * is rejected so NO analysis field is written (the raw inquiry is already committed and kept). A
+   * RULE_BASED error_message is a safe fallback reason persisted only in analysis history, never
    * copied to the current inquiry row. 中文：校验每个必填分析字段及来源/优先级契约。DTO 使用可空 Double/Boolean
-   * 区分字段缺失与合法值；非法响应被拒绝，任何分析字段都不写入（但原始咨询已提交且保留）。RULE_BASED 的
-   * error_message 是安全降级原因，只写入分析历史，绝不复制到当前咨询行。
+   * 区分字段缺失与合法值；非法响应被拒绝，任何分析字段都不写入（但原始咨询已提交且保留）。RULE_BASED 的 error_message
+   * 是安全降级原因，只写入分析历史，绝不复制到当前咨询行。
    */
   private void validateAnalysis(InquiryAnalysisResponse analysis) {
     if (analysis == null

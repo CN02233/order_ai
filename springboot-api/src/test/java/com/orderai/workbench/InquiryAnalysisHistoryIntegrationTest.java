@@ -2,6 +2,7 @@ package com.orderai.workbench;
 
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static org.hamcrest.Matchers.nullValue;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
 import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
@@ -9,6 +10,8 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
 
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.orderai.workbench.dto.response.AnalysisHistoryItem;
+import com.orderai.workbench.dto.response.InquiryResponse;
+import com.orderai.workbench.dto.response.InquiryStatusResponse;
 import com.orderai.workbench.dto.response.ReanalyzeResponse;
 import com.orderai.workbench.entity.Inquiry;
 import com.orderai.workbench.entity.InquiryAnalysis;
@@ -22,6 +25,7 @@ import java.io.IOException;
 import java.io.OutputStream;
 import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
+import java.time.LocalDateTime;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
@@ -55,9 +59,8 @@ import org.springframework.web.server.ResponseStatusException;
  * Service/Repository is mocked. Concurrency cases use real threads, real row locks and gated HTTP
  * responses to force deterministic out-of-order completion.
  *
- * <p>中文：T5 分析历史集成测试运行在真实 H2 数据库上，使用真实的 REQUIRES_NEW 事务与 PESSIMISTIC_WRITE 锁。
- * 唯一被桩化的是远程 Python HTTP 端点；不 mock 任何 Service/Repository。并发用例使用真实线程、真实行锁与受控 HTTP
- * 响应来确定性地制造乱序完成。
+ * <p>中文：T5 分析历史集成测试运行在真实 H2 数据库上，使用真实的 REQUIRES_NEW 事务与 PESSIMISTIC_WRITE 锁。 唯一被桩化的是远程 Python HTTP
+ * 端点；不 mock 任何 Service/Repository。并发用例使用真实线程、真实行锁与受控 HTTP 响应来确定性地制造乱序完成。
  */
 @SpringBootTest
 @AutoConfigureMockMvc
@@ -127,7 +130,8 @@ class InquiryAnalysisHistoryIntegrationTest {
     createdIds.clear();
   }
 
-  private Inquiry seed(String category, String priority, String categorySource, String prioritySource) {
+  private Inquiry seed(
+      String category, String priority, String categorySource, String prioritySource) {
     Inquiry i = new Inquiry("t5-" + UUID.randomUUID(), EMAIL, SUBJECT, BODY, category);
     i.aiCategory = category;
     i.priority = priority;
@@ -157,7 +161,9 @@ class InquiryAnalysisHistoryIntegrationTest {
     assertThat(response.analysisStatus()).isEqualTo("SUCCESS");
     Inquiry row = inquiries.findByIdempotencyKey(key).orElseThrow();
     track(row.id);
-    assertThat(row.status).isNull(); // EN: analysis never touches business status. 中文：分析不碰业务状态。
+    // EN: Creation initializes business status to PENDING; analysis never touches it.
+    // 中文：创建时业务状态初始化为 PENDING；分析流程从不修改业务状态。
+    assertThat(row.status).isEqualTo("PENDING");
     assertThat(row.analysisStatus).isEqualTo("SUCCESS");
     assertThat(analyses.findByInquiry_IdOrderByVersionAsc(row.id))
         .singleElement()
@@ -167,7 +173,8 @@ class InquiryAnalysisHistoryIntegrationTest {
               assertThat(a.status).isEqualTo("SUCCESS");
               assertThat(a.category).isEqualTo("ORDER_QUERY");
               assertThat(a.priority).isEqualTo("HIGH");
-              assertThat(a.errorMessage).isNull(); // EN: AI success has no fallback reason. 中文：AI 成功没有降级原因。
+              assertThat(a.errorMessage)
+                  .isNull(); // EN: AI success has no fallback reason. 中文：AI 成功没有降级原因。
               assertThat(a.completedAt).isNotNull();
             });
     InquiryAnalysis v1 = analyses.findByInquiry_IdAndVersion(row.id, 1).orElseThrow();
@@ -175,6 +182,69 @@ class InquiryAnalysisHistoryIntegrationTest {
     assertThat(row.categorySource).isEqualTo("AI");
     assertThat(row.prioritySource).isEqualTo("AI");
     assertThat(row.priority).isEqualTo("HIGH");
+  }
+
+  @Test
+  @DisplayName("T7-6: create persists business status PENDING into the database")
+  void createPersistsPendingStatusInDatabase() {
+    String key = "t76-create-pending-" + UUID.randomUUID();
+    service.create(payload(), key);
+
+    Inquiry row = inquiries.findByIdempotencyKey(key).orElseThrow();
+    track(row.id);
+    // EN: Read the committed column directly, not from a possibly stale persistence context.
+    // 中文：直接读取已提交的列，避免旧持久化上下文掩盖真实数据库状态。
+    String dbStatus =
+        jdbc.queryForObject("SELECT status FROM inquiries WHERE id = ?", String.class, row.id);
+    assertThat(dbStatus).isEqualTo("PENDING");
+  }
+
+  @Test
+  @DisplayName("T7-6: an inquiry created through the API can immediately make a legal transition")
+  void createdInquiryCanTransitionToLegalStatus() {
+    String key = "t76-create-transition-" + UUID.randomUUID();
+    service.create(payload(), key);
+    long id = inquiries.findByIdempotencyKey(key).orElseThrow().id;
+    track(id);
+
+    InquiryStatusResponse result = service.changeStatus(id, "IN_PROGRESS");
+
+    assertThat(result.previousStatus()).isEqualTo("PENDING");
+    assertThat(result.currentStatus()).isEqualTo("IN_PROGRESS");
+    String dbStatus =
+        jdbc.queryForObject("SELECT status FROM inquiries WHERE id = ?", String.class, id);
+    assertThat(dbStatus).isEqualTo("IN_PROGRESS");
+    Long recordCount =
+        jdbc.queryForObject(
+            "SELECT COUNT(*) FROM inquiry_handling_record WHERE inquiry_id = ?", Long.class, id);
+    assertThat(recordCount).isEqualTo(1L);
+  }
+
+  @Test
+  @DisplayName("T7-6: a historical row with NULL status still rejects transitions with 409")
+  void historicalNullStatusStillRejectsTransition() {
+    // EN: Entity construction leaves status NULL, exactly like a pre-T7-6 legacy row. No backfill.
+    // 中文：构造器不设置 status，与 T7-6 之前的历史行一致；不做任何回填。
+    Inquiry legacy = new Inquiry("t76-legacy-" + UUID.randomUUID(), EMAIL, SUBJECT, BODY, "OTHER");
+    Inquiry saved = inquiries.saveAndFlush(legacy);
+    track(saved.id);
+
+    assertThatThrownBy(() -> service.changeStatus(saved.id, "IN_PROGRESS"))
+        .isInstanceOf(ResponseStatusException.class)
+        .satisfies(
+            thrown ->
+                assertThat(((ResponseStatusException) thrown).getStatusCode().value())
+                    .isEqualTo(409));
+
+    String dbStatus =
+        jdbc.queryForObject("SELECT status FROM inquiries WHERE id = ?", String.class, saved.id);
+    assertThat(dbStatus).isNull();
+    Long recordCount =
+        jdbc.queryForObject(
+            "SELECT COUNT(*) FROM inquiry_handling_record WHERE inquiry_id = ?",
+            Long.class,
+            saved.id);
+    assertThat(recordCount).isZero();
   }
 
   @Test
@@ -220,13 +290,15 @@ class InquiryAnalysisHistoryIntegrationTest {
     assertThat(result.errorMessage()).isEqualTo("AI_INVALID_RESPONSE");
     Inquiry reloaded = inquiries.findById(base.id).orElseThrow();
     assertThat(reloaded.currentAnalysisId).isEqualTo(first.id); // EN: current unchanged. 中文：当前分析未变。
-    assertThat(reloaded.analysisStatus).isEqualTo("FAILED"); // EN: latest attempt failed. 中文：最新尝试失败。
+    assertThat(reloaded.analysisStatus)
+        .isEqualTo("FAILED"); // EN: latest attempt failed. 中文：最新尝试失败。
     assertThat(analyses.findByInquiry_IdAndVersion(base.id, 2).orElseThrow().status)
         .isEqualTo("FAILED");
   }
 
   @Test
-  @DisplayName("AI response with null priority fails and keeps the previous successful analysis current")
+  @DisplayName(
+      "AI response with null priority fails and keeps the previous successful analysis current")
   void aiNullPriorityAfterSuccessKeepsCurrent() {
     Inquiry base = seed("REFUND", "MEDIUM", "AI", "AI");
     InquiryAnalysis first = appendSuccess(base, 1, "REFUND", "MEDIUM");
@@ -323,7 +395,8 @@ class InquiryAnalysisHistoryIntegrationTest {
   }
 
   @Test
-  @DisplayName("Idempotent replay on the real service does not call Python again or duplicate history")
+  @DisplayName(
+      "Idempotent replay on the real service does not call Python again or duplicate history")
   void replayDoesNotDuplicateHistoryOnRealService() {
     String key = "t5-replay-" + UUID.randomUUID();
     handler.defaultResponse = ok(aiJson("REFUND", "HIGH", true));
@@ -334,7 +407,8 @@ class InquiryAnalysisHistoryIntegrationTest {
 
     assertThat(replay.inquiryId()).isEqualTo(first.inquiryId());
     assertThat(replay.replayed()).isTrue();
-    assertThat(handler.calls.get()).isEqualTo(callsAfterFirst); // EN: no second Python call. 中文：无第二次 Python 调用。
+    assertThat(handler.calls.get())
+        .isEqualTo(callsAfterFirst); // EN: no second Python call. 中文：无第二次 Python 调用。
     Inquiry row = inquiries.findByIdempotencyKey(key).orElseThrow();
     track(row.id);
     assertThat(analyses.findByInquiry_IdOrderByVersionAsc(row.id)).hasSize(1);
@@ -426,7 +500,8 @@ class InquiryAnalysisHistoryIntegrationTest {
     assertThat(reloaded.currentAnalysisId).isEqualTo(v3.analysisId());
     List<AnalysisHistoryItem> history = service.listAnalyses(base.id);
     assertThat(history).extracting(AnalysisHistoryItem::version).containsExactly(1, 2, 3, 4);
-    assertThat(history.stream().filter(AnalysisHistoryItem::current)).singleElement()
+    assertThat(history.stream().filter(AnalysisHistoryItem::current))
+        .singleElement()
         .satisfies(item -> assertThat(item.version()).isEqualTo(3));
   }
 
@@ -545,9 +620,328 @@ class InquiryAnalysisHistoryIntegrationTest {
     mockMvc
         .perform(post("/api/inquiries/{id}/reanalyze", 999_999L))
         .andExpect(status().isNotFound());
+    mockMvc.perform(get("/api/inquiries/{id}/analyses", 999_999L)).andExpect(status().isNotFound());
+  }
+
+  @Test
+  @DisplayName(
+      "List and detail read the authoritative analysis_status while keeping the older current AI result")
+  void managementViewsUseAuthoritativeAnalysisStatus() throws Exception {
+    Inquiry base = seed("REFUND", "MEDIUM", "AI", "AI");
+    InquiryAnalysis v1 = new InquiryAnalysis();
+    v1.inquiry = base;
+    v1.version = 1;
+    v1.status = "SUCCESS";
+    v1.category = "REFUND";
+    v1.priority = "MEDIUM";
+    v1.analysisSource = "AI";
+    InquiryAnalysis current = analyses.saveAndFlush(v1);
+
+    InquiryAnalysis v2 = new InquiryAnalysis();
+    v2.inquiry = base;
+    v2.version = 2;
+    v2.status = "FAILED";
+    v2.errorMessage = "AI_TIMEOUT";
+    analyses.saveAndFlush(v2);
+
+    // EN: Newest attempt failed while current_analysis_id still points at v1. Both list and detail
+    //     must report FAILED, yet the current AI snapshot from v1 must remain visible.
+    // 中文：最新尝试失败，但 current_analysis_id 仍指向 v1。列表与详情都必须显示 FAILED，
+    //     同时来自 v1 的当前 AI 快照必须仍然可见。
+    base.currentAnalysisId = current.id;
+    base.analysisStatus = "FAILED";
+    base.aiCategory = "REFUND";
+    base.confidence = 0.87;
+    base.suggestedReply = "Current successful answer";
+    base.analysisSource = "AI";
+    base.status = "CLOSED";
+    base.priority = "URGENT";
+    base.prioritySource = "HUMAN";
+    base.category = "COMPLAINT";
+    base.categorySource = "HUMAN";
+    base.handledAt = LocalDateTime.of(2026, 11, 21, 9, 30);
+    inquiries.saveAndFlush(base);
+
     mockMvc
-        .perform(get("/api/inquiries/{id}/analyses", 999_999L))
-        .andExpect(status().isNotFound());
+        .perform(get("/api/inquiries/{id}", base.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.status").value("CLOSED"))
+        .andExpect(jsonPath("$.data.priority").value("URGENT"))
+        .andExpect(jsonPath("$.data.priority_source").value("HUMAN"))
+        .andExpect(jsonPath("$.data.category_source").value("HUMAN"))
+        .andExpect(jsonPath("$.data.analysis_status").value("FAILED"))
+        .andExpect(jsonPath("$.data.ai_category").value("REFUND"))
+        .andExpect(jsonPath("$.data.confidence").value(0.87))
+        .andExpect(jsonPath("$.data.suggested_reply").value("Current successful answer"))
+        .andExpect(jsonPath("$.data.analysis_source").value("AI"));
+
+    mockMvc
+        .perform(get("/api/inquiries").param("page", "0").param("size", "50"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.content[0].id").value(base.id))
+        .andExpect(jsonPath("$.data.content[0].status").value("CLOSED"))
+        .andExpect(jsonPath("$.data.content[0].priority").value("URGENT"))
+        .andExpect(jsonPath("$.data.content[0].priority_source").value("HUMAN"))
+        .andExpect(jsonPath("$.data.content[0].category_source").value("HUMAN"))
+        .andExpect(jsonPath("$.data.content[0].analysis_status").value("FAILED"))
+        .andExpect(jsonPath("$.data.content[0].ai_category").value("REFUND"));
+  }
+
+  @Test
+  @DisplayName(
+      "List and detail keep NULL analysis_status instead of inferring from analysis_source")
+  void managementViewsKeepNullAnalysisStatus() throws Exception {
+    Inquiry row = seed("REFUND", "MEDIUM", "AI", "AI");
+    // EN: A historical row has no persisted status but still carries an AI snapshot. Both views
+    //     must report NULL; no source-based guess is permitted and nothing is backfilled.
+    // 中文：历史行没有落库状态，但仍带 AI 快照。列表与详情都必须返回 NULL，不得按来源猜测，也不做回填。
+    row.analysisStatus = null;
+    row.analysisSource = "AI";
+    row.confidence = 0.9;
+    row.suggestedReply = "Current successful answer";
+    inquiries.saveAndFlush(row);
+
+    mockMvc
+        .perform(get("/api/inquiries/{id}", row.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.analysis_status").value(nullValue()))
+        .andExpect(jsonPath("$.data.analysis_source").value("AI"))
+        .andExpect(jsonPath("$.data.ai_category").value("REFUND"))
+        .andExpect(jsonPath("$.data.suggested_reply").value("Current successful answer"));
+
+    mockMvc
+        .perform(get("/api/inquiries").param("page", "0").param("size", "50"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.content[0].id").value(row.id))
+        .andExpect(jsonPath("$.data.content[0].analysis_status").value(nullValue()))
+        .andExpect(jsonPath("$.data.content[0].analysis_source").value("AI"));
+
+    InquiryResponse replay = service.create(payload(), row.idempotencyKey);
+    assertThat(replay.replayed()).isTrue();
+    assertThat(replay.analysisStatus()).isNull();
+    assertThat(replay.analysisSource()).isEqualTo("AI");
+    assertThat(handler.calls.get()).isZero(); // EN: no AI call on replay. 中文：重放未调用 AI。
+    assertThat(analyses.findByInquiry_IdOrderByVersionAsc(row.id)).isEmpty();
+    assertThat(inquiries.findById(row.id).orElseThrow().analysisStatus).isNull();
+  }
+
+  // ------------------------------------------------------------------ T7-2 status semantics
+
+  @Test
+  @DisplayName("A: first analysis SUCCESS replays SUCCESS with one history row and one AI call")
+  void scenarioAFirstSuccessReplayAndViews() throws Exception {
+    String key = "t7-a-" + UUID.randomUUID();
+    handler.defaultResponse = ok(aiJson("ORDER_QUERY", "HIGH", false));
+
+    InquiryResponse first = service.create(payload(), key);
+    InquiryResponse replay = service.create(payload(), key);
+    Inquiry row = inquiries.findByIdempotencyKey(key).orElseThrow();
+    track(row.id);
+
+    assertThat(first.analysisStatus()).isEqualTo("SUCCESS");
+    assertThat(replay.replayed()).isTrue();
+    assertThat(replay.analysisStatus()).isEqualTo("SUCCESS");
+    assertThat(replay.analysisError()).isNull();
+    assertThat(handler.calls.get()).isEqualTo(1);
+    assertThat(analyses.findByInquiry_IdOrderByVersionAsc(row.id)).hasSize(1);
+    assertThat(row.analysisStatus).isEqualTo("SUCCESS");
+    assertThat(row.currentAnalysisId)
+        .isEqualTo(analyses.findByInquiry_IdOrderByVersionAsc(row.id).get(0).id);
+
+    mockMvc
+        .perform(get("/api/inquiries/{id}", row.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.analysis_status").value("SUCCESS"));
+    mockMvc
+        .perform(get("/api/inquiries").param("page", "0").param("size", "50"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.content[0].analysis_status").value("SUCCESS"));
+  }
+
+  @Test
+  @DisplayName(
+      "B: first failure replays FAILED with the persisted safe code, no current and no AI result")
+  void scenarioBFirstFailureReplayAndViews() throws Exception {
+    String key = "t7-b-" + UUID.randomUUID();
+    handler.defaultResponse = error(500, "{\"detail\":\"boom\"}");
+
+    InquiryResponse first = service.create(payload(), key);
+    InquiryResponse replay = service.create(payload(), key);
+    Inquiry row = inquiries.findByIdempotencyKey(key).orElseThrow();
+    track(row.id);
+
+    assertThat(first.analysisStatus()).isEqualTo("FAILED");
+    assertThat(first.analysisError()).isEqualTo("AI_HTTP_ERROR");
+    assertThat(replay.replayed()).isTrue();
+    assertThat(replay.analysisStatus()).isEqualTo("FAILED");
+    assertThat(replay.analysisError()).isEqualTo("AI_HTTP_ERROR");
+    assertThat(handler.calls.get()).isEqualTo(1);
+    assertThat(analyses.findByInquiry_IdOrderByVersionAsc(row.id)).hasSize(1);
+    assertThat(analyses.findByInquiry_IdOrderByVersionAsc(row.id).get(0).errorMessage)
+        .isEqualTo("AI_HTTP_ERROR");
+    assertThat(row.analysisStatus).isEqualTo("FAILED");
+    assertThat(row.currentAnalysisId).isNull();
+    assertThat(row.category).isNull();
+    assertThat(row.aiCategory).isNull();
+
+    mockMvc
+        .perform(get("/api/inquiries/{id}", row.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.analysis_status").value("FAILED"))
+        .andExpect(jsonPath("$.data.ai_category").value(nullValue()))
+        .andExpect(jsonPath("$.data.analysis_source").value(nullValue()));
+    mockMvc
+        .perform(get("/api/inquiries").param("page", "0").param("size", "50"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.content[0].analysis_status").value("FAILED"));
+  }
+
+  @Test
+  @DisplayName(
+      "C: success then failed reanalysis replays FAILED while the old current result stays")
+  void scenarioCSuccessThenFailureKeepsCurrentResult() throws Exception {
+    String key = "t7-c-" + UUID.randomUUID();
+    handler.defaultResponse = ok(aiJson("REFUND", "HIGH", true));
+
+    InquiryResponse first = service.create(payload(), key);
+    Inquiry row = inquiries.findByIdempotencyKey(key).orElseThrow();
+    track(row.id);
+    InquiryAnalysis v1 = analyses.findByInquiry_IdOrderByVersionAsc(row.id).get(0);
+
+    handler.defaultResponse = error(500, "{\"detail\":\"boom\"}");
+    ReanalyzeResponse failed = service.reanalyze(row.id);
+    InquiryResponse replay = service.create(payload(), key);
+
+    assertThat(first.analysisStatus()).isEqualTo("SUCCESS");
+    assertThat(failed.analysisStatus()).isEqualTo("FAILED");
+    assertThat(replay.replayed()).isTrue();
+    assertThat(replay.analysisStatus()).isEqualTo("FAILED");
+    assertThat(replay.analysisError()).isEqualTo("AI_HTTP_ERROR");
+    assertThat(replay.aiCategory()).isEqualTo("REFUND");
+    assertThat(replay.suggestedReply()).isEqualTo("reply");
+
+    Inquiry reloaded = inquiries.findById(row.id).orElseThrow();
+    assertThat(reloaded.analysisStatus).isEqualTo("FAILED");
+    assertThat(reloaded.currentAnalysisId).isEqualTo(v1.id);
+    assertThat(reloaded.aiCategory).isEqualTo("REFUND");
+    assertThat(reloaded.suggestedReply).isEqualTo("reply");
+    List<AnalysisHistoryItem> history = service.listAnalyses(row.id);
+    assertThat(history).extracting(AnalysisHistoryItem::version).containsExactly(1, 2);
+    assertThat(history.get(0).current()).isTrue();
+    assertThat(history.get(1).current()).isFalse();
+    assertThat(history.get(1).errorMessage()).isEqualTo("AI_HTTP_ERROR");
+
+    mockMvc
+        .perform(get("/api/inquiries/{id}", row.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.analysis_status").value("FAILED"))
+        .andExpect(jsonPath("$.data.ai_category").value("REFUND"))
+        .andExpect(jsonPath("$.data.suggested_reply").value("reply"));
+    mockMvc
+        .perform(get("/api/inquiries").param("page", "0").param("size", "50"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.content[0].analysis_status").value("FAILED"))
+        .andExpect(jsonPath("$.data.content[0].ai_category").value("REFUND"));
+  }
+
+  @Test
+  @DisplayName("D: failure then successful reanalysis replays SUCCESS with a single current row")
+  void scenarioDFailureThenSuccessReplay() throws Exception {
+    String key = "t7-d-" + UUID.randomUUID();
+    handler.defaultResponse = error(503, "{}");
+
+    InquiryResponse first = service.create(payload(), key);
+    Inquiry row = inquiries.findByIdempotencyKey(key).orElseThrow();
+    track(row.id);
+    assertThat(first.analysisStatus()).isEqualTo("FAILED");
+
+    handler.defaultResponse = ok(aiJson("COMPLAINT", "URGENT", true));
+    ReanalyzeResponse second = service.reanalyze(row.id);
+    InquiryResponse replay = service.create(payload(), key);
+
+    assertThat(second.analysisStatus()).isEqualTo("SUCCESS");
+    assertThat(replay.replayed()).isTrue();
+    assertThat(replay.analysisStatus()).isEqualTo("SUCCESS");
+    assertThat(replay.analysisError()).isNull();
+
+    Inquiry reloaded = inquiries.findById(row.id).orElseThrow();
+    assertThat(reloaded.analysisStatus).isEqualTo("SUCCESS");
+    assertThat(reloaded.currentAnalysisId).isEqualTo(second.analysisId());
+    List<AnalysisHistoryItem> history = service.listAnalyses(row.id);
+    assertThat(history).extracting(AnalysisHistoryItem::version).containsExactly(1, 2);
+    assertThat(history.stream().filter(AnalysisHistoryItem::current))
+        .singleElement()
+        .satisfies(item -> assertThat(item.version()).isEqualTo(2));
+
+    mockMvc
+        .perform(get("/api/inquiries/{id}", row.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.analysis_status").value("SUCCESS"));
+    mockMvc
+        .perform(get("/api/inquiries").param("page", "0").param("size", "50"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.content[0].analysis_status").value("SUCCESS"));
+  }
+
+  @Test
+  @DisplayName("E: RULE_BASED fallback reports SUCCESS with the safe reason, never PENDING")
+  void scenarioERuleBasedFallbackKeepsSuccessAndReason() throws Exception {
+    String key = "t7-e-" + UUID.randomUUID();
+    handler.defaultResponse = ok(ruleJson("REFUND"));
+
+    InquiryResponse first = service.create(payload(), key);
+    InquiryResponse replay = service.create(payload(), key);
+    Inquiry row = inquiries.findByIdempotencyKey(key).orElseThrow();
+    track(row.id);
+
+    assertThat(first.analysisStatus()).isEqualTo("SUCCESS");
+    assertThat(first.analysisSource()).isEqualTo("RULE_BASED");
+    assertThat(replay.analysisStatus()).isEqualTo("SUCCESS");
+    assertThat(replay.analysisSource()).isEqualTo("RULE_BASED");
+    assertThat(row.analysisStatus).isEqualTo("SUCCESS");
+    assertThat(row.currentAnalysisId).isNotNull();
+    assertThat(analyses.findByInquiry_IdOrderByVersionAsc(row.id).get(0).errorMessage)
+        .isEqualTo("LLM is not configured");
+
+    mockMvc
+        .perform(get("/api/inquiries/{id}", row.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.analysis_status").value("SUCCESS"))
+        .andExpect(jsonPath("$.data.analysis_source").value("RULE_BASED"));
+    mockMvc
+        .perform(get("/api/inquiries").param("page", "0").param("size", "50"))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.content[0].analysis_status").value("SUCCESS"));
+  }
+
+  @Test
+  @DisplayName("F: human category/priority survive a later failure while status becomes FAILED")
+  void scenarioFHumanFieldsSurviveLaterFailure() throws Exception {
+    Inquiry base = seed("COMPLAINT", "URGENT", "HUMAN", "HUMAN");
+    handler.defaultResponse = error(500, "{\"detail\":\"boom\"}");
+
+    ReanalyzeResponse failed = service.reanalyze(base.id);
+    InquiryResponse replay = service.create(payload(), base.idempotencyKey);
+
+    assertThat(failed.analysisStatus()).isEqualTo("FAILED");
+    assertThat(replay.replayed()).isTrue();
+    assertThat(replay.analysisStatus()).isEqualTo("FAILED");
+    assertThat(replay.analysisError()).isEqualTo("AI_HTTP_ERROR");
+
+    Inquiry reloaded = inquiries.findById(base.id).orElseThrow();
+    assertThat(reloaded.category).isEqualTo("COMPLAINT");
+    assertThat(reloaded.categorySource).isEqualTo("HUMAN");
+    assertThat(reloaded.priority).isEqualTo("URGENT");
+    assertThat(reloaded.prioritySource).isEqualTo("HUMAN");
+    assertThat(reloaded.analysisStatus).isEqualTo("FAILED");
+    assertThat(reloaded.currentAnalysisId).isNull();
+
+    mockMvc
+        .perform(get("/api/inquiries/{id}", base.id))
+        .andExpect(status().isOk())
+        .andExpect(jsonPath("$.data.category").value("COMPLAINT"))
+        .andExpect(jsonPath("$.data.priority").value("URGENT"))
+        .andExpect(jsonPath("$.data.analysis_status").value("FAILED"));
   }
 
   // ------------------------------------------------------------------ concurrency
@@ -699,7 +1093,8 @@ class InquiryAnalysisHistoryIntegrationTest {
 
   // ------------------------------------------------------------------ helpers
 
-  private InquiryAnalysis appendSuccess(Inquiry inquiry, int version, String category, String priority) {
+  private InquiryAnalysis appendSuccess(
+      Inquiry inquiry, int version, String category, String priority) {
     com.orderai.workbench.entity.InquiryAnalysis row =
         new com.orderai.workbench.entity.InquiryAnalysis();
     row.inquiry = inquiry;

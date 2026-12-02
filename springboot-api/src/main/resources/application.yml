@@ -1,3 +1,8 @@
+# EN: pageSerializationMode=VIA_DTO makes Boot's SpringDataWebAutoConfiguration back off, so these
+#     properties are NOT bound to the resolver. The effective max page size (100) is set globally
+#     by config/PageableConfig.java; per-endpoint @PageableDefault provides the actual default.
+# 中文：VIA_DTO 序列化模式会让 Boot 的 SpringDataWebAutoConfiguration 退避，这些配置不会绑定到解析器。
+#     实际生效的上限 100 由 config/PageableConfig.java 全局设置；默认值由端点上的 @PageableDefault 决定。
 spring:
   data:
     web:

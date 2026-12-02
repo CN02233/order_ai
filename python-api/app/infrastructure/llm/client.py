@@ -6,7 +6,7 @@ SDK failure becomes a generic LlmAnalysisError before it reaches a caller or a l
 中文：SDK 只在真正调用时才导入，因此导入应用时不要求依赖存在或配置了 Key。配置在调用时读取；
 所有 SDK 失败都会先转成通用的 LlmAnalysisError，绝不带到调用方或日志里。
 """
-from typing import Any, Protocol
+from typing import Any, Iterator, Protocol
 
 from app.infrastructure.llm.config import LlmConfig
 from app.infrastructure.llm.errors import (
@@ -22,6 +22,9 @@ class ChatClient(Protocol):
     """EN: Minimal seam for tests and the Groq adapter. 中文：测试与 Groq 适配器共用的最小接口。"""
 
     def complete(self, system_prompt: str, user_prompt: str) -> str:
+        ...
+
+    def stream(self, system_prompt: str, messages: list[dict[str, str]]) -> Iterator[str]:
         ...
 
 
@@ -73,6 +76,47 @@ class GroqChatClient:
             return response.choices[0].message.content or ""
         except (AttributeError, IndexError, TypeError):
             raise LlmAnalysisError(REASON_EMPTY_RESPONSE) from None
+
+    def stream(self, system_prompt: str, messages: list[dict[str, str]]) -> Iterator[str]:
+        """EN: Stream chat deltas from Groq. No fake tokens are produced on failure.
+
+        中文：从 Groq 流式返回回复增量。失败时绝不伪造 token。
+        """
+        config = self._config_override or LlmConfig.from_env()
+        if not config.api_key:
+            raise LlmAnalysisError(REASON_NOT_CONFIGURED)
+        try:
+            from groq import Groq
+        except ImportError:
+            raise LlmAnalysisError(REASON_NOT_CONFIGURED) from None
+
+        try:
+            with Groq(
+                api_key=config.api_key,
+                timeout=config.timeout_seconds,
+                max_retries=0,
+            ) as client:
+                response = client.chat.completions.create(
+                    model=config.model,
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        *messages,
+                    ],
+                    temperature=0.2,
+                    timeout=config.timeout_seconds,
+                    stream=True,
+                )
+                for chunk in response:
+                    try:
+                        delta = chunk.choices[0].delta.content
+                    except (AttributeError, IndexError, TypeError):
+                        continue
+                    if delta:
+                        yield delta
+        except LlmAnalysisError:
+            raise
+        except Exception as exc:
+            raise LlmAnalysisError(self._failure_reason(exc)) from None
 
     @staticmethod
     def _failure_reason(exc: BaseException) -> str:
