@@ -38,7 +38,7 @@ Each feature below describes what it does, how it works in the current code, and
 
 ## 5. SSE Streaming Response
 
-**What it does.** Displays the AI reply as it is generated, word by word.
+**What it does.** Displays the AI reply in real time, as the response is generated.
 
 **How it works.** Spring Boot exposes `POST /api/chat/sessions/{id}/messages/stream` with `text/event-stream`. Events are `status`, `delta`, `intent`, `done` and `error`. The Vue client parses the stream with `fetch + ReadableStream` and appends each `delta` to the visible reply.
 

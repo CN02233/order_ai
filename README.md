@@ -19,6 +19,12 @@ Business rules are deterministic; refund requests are created for human review a
 refunds automatically. The customer inquiry module is a Groq-driven multi-turn AI conversation with
 SSE streaming; the agent can take over a session and hand it back to the AI.
 
+## Portfolio
+
+A curated English project portfolio is in [`portfolio/README.md`](portfolio/README.md). It gives a
+non-technical overview of the problem, solution, architecture, features, validation evidence,
+technical decisions and known limitations. It is documentation only and contains no business code.
+
 ## Clone the two repositories
 
 ```sh

@@ -16,7 +16,7 @@ This system closes that gap. The AI assistant reads real order and product data 
 - **Product inventory query** — answers stock questions from the current catalogue, without inventing numbers.
 - **Refund inquiry** — explains the refund process and collects details; it **never executes a refund**.
 - **AI multi-turn conversation** — remembers earlier messages in the same session.
-- **SSE streaming replies** — the answer appears word by word in the browser.
+- **SSE streaming replies** — the answer appears in real time, as the response is generated.
 - **Chat session persistence** — sessions and messages are stored in MySQL; refreshing the page restores the conversation.
 - **Human handoff** — an explicit action moves a session to `WAITING_HUMAN` and stops the AI.
 - **Agent reply, resolve and resume AI** — the agent answers, marks the session resolved, or gives it back to the AI.
@@ -69,7 +69,7 @@ Refund requests are created for human review through the existing business API. 
 | Python (`pytest`) | 57 passed |
 | Vue (`jest`) | 15 suites / 341 tests passed |
 | Vue production build | success |
-| Real Groq API + real MySQL 8.0.46 | five business scenarios and seven exception cases validated |
+| Real Groq API + real MySQL 8.0.46 | five business scenarios and six real-API exception cases validated (one further exception case covered by a mocked unit test) |
 
 Real LLM validation and automated Mock tests are reported separately; see [TESTING_AND_VALIDATION.md](TESTING_AND_VALIDATION.md).
 

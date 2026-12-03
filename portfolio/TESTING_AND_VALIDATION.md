@@ -40,7 +40,9 @@ A minimal probe (`POST /chat/stream`) returned `status/delta/intent/done` with t
 | Refund inquiry | "I want to request a refund." | Passed. `REFUND` intent with `MEDIUM` priority saved; the AI explained the process and asked for details; the refund-request count stayed unchanged. |
 | Human handoff | Explicit handoff, agent reply, resolve, resume AI | Passed. Session became `WAITING_HUMAN`, AI stopped, agent saw the queue, HUMAN message persisted and was visible to the customer, `resolve` set `RESOLVED`, `resume-ai` returned to `ACTIVE`. |
 
-### Exception handling
+### Exception handling — real API validation
+
+Six exception cases were exercised against running services (isolated Java/Python instances and real MySQL, using either a real key or an injected fake key for the failure cases):
 
 | Exception | Result |
 |---|---|
@@ -49,10 +51,17 @@ A minimal probe (`POST /chat/stream`) returned `status/delta/intent/done` with t
 | SSE interruption | Customer message persisted; the background job still stored the complete reply |
 | Duplicate customer submission | Two distinct customer messages, no hidden duplicate |
 | Retry after AI failure | Customer message stayed at one; failed attempts logged; no fabricated success reply |
-| Chat history load failure | Vue showed an error without crashing (unit test with mocked rejection) |
 | Customer message after handoff | Only `waiting_human` status event; no AI call; session state intact |
 
-Four safety principles held throughout: customer messages are not lost, not duplicated, AI replies are not fabricated, and session state is not broken.
+### Exception handling — automated Mock test
+
+One further case was covered by a mocked unit test, **not** by a real API call:
+
+| Exception | Result |
+|---|---|
+| Chat history load failure | Vue showed an error without crashing and an empty message list (Jest unit test with a mocked `/messages` rejection) |
+
+Four safety principles held across both groups: customer messages are not lost, not duplicated, AI replies are not fabricated, and session state is not broken.
 
 Two real blocking defects found during this validation were fixed and covered by regression tests: a context key mismatch (`customer_orders` vs `orders`) that silently dropped real order data, and an HTTP/2-to-HTTP/1 issue between the JDK client and uvicorn.
 
