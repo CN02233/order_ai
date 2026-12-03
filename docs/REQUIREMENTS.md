@@ -75,8 +75,9 @@ Spring Boot（业务/规则/会话编排）、Vue 2（客服工作台 + 客户�
 - 真实联调：场景 A（订单查询）/B（商品库存）/C（多轮+刷新恢复）/D（退款流程，不执行退款）/
   E（转人工全链路）全部通过；异常 7 项（超时、无效 Key、SSE 中断、重复发送、失败重试、
   历史加载失败、接管后客户发消息）全部通过。
-- 自动化：Java 254/0 fail/3 skip；Python 57；Vue 15 suites/338（后续修复客户页订单加载，增至 341）；
-  生产构建与两仓 `git diff --check` 通过。
+- 自动化：Java 254/0 fail/3 skip；Python 57；Vue 15 suites / 341 tests（以最新前端仓库
+  `npx jest --runInBand` 实测为准，含客户页订单自动加载的 3 条回归）；生产构建与两仓
+  `git diff --check` 通过。
 - 真实 Groq 联调与自动化 Mock 测试严格分开记录，不混为一谈。
 - 验收结论：**核心业务能力有条件通过**。上线前须处理：清空敏感样例值、用 IDE 重启旧服务、
   确认 Groq 出口代理策略、产品确认是否要「文本自动转人工」。详见 `outputs/T9_final_acceptance_report.md`。

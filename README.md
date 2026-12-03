@@ -1,18 +1,39 @@
 # AI-Ready Customer Inquiry & Order Automation System
 
-The project is split into three independent applications:
+The system is delivered as **two independent GitHub repositories** — a backend repo and a frontend
+repo. Clone and run them separately; neither is a subdirectory of the other.
 
-- `python-api/` — FastAPI inquiry-analysis and real-time AI-chat service. It calls Groq for
-  classification and streaming replies, falls back to deterministic rules for analysis, and never
-  owns or reads business data directly.
-- `springboot-api/` — Spring Boot business API plus the AI-chat orchestration layer (sessions,
-  messages, SSE relay, human handoff). It owns all business data in MySQL.
-- `vue-workbench/` — Vue 2 customer support workbench, including the customer AI-chat page and the
-  agent handoff console.
+- **Backend (this repository)** — `https://github.com/CN02233/order_ai.git`. It contains two
+  applications:
+  - `python-api/` — FastAPI inquiry-analysis and real-time AI-chat service. It calls Groq for
+    classification and streaming replies, falls back to deterministic rules for analysis, and never
+    owns or reads business data directly.
+  - `springboot-api/` — Spring Boot business API plus the AI-chat orchestration layer (sessions,
+    messages, SSE relay, human handoff). It owns all business data in MySQL.
+- **Frontend (separate repository)** — `https://github.com/CN02233/vue_workbench.git`. It contains
+  the Vue 2 customer support workbench at the repository root, including the customer AI-chat page
+  (`/#/customer-inquiry`) and the agent handoff console (`/#/agent-chat`). There is no
+  `vue-workbench/` directory inside this backend repository.
 
 Business rules are deterministic; refund requests are created for human review and never execute
 refunds automatically. The customer inquiry module is a Groq-driven multi-turn AI conversation with
 SSE streaming; the agent can take over a session and hand it back to the AI.
+
+## Clone the two repositories
+
+```sh
+# 1) Backend: Python AI service + Spring Boot business API
+git clone https://github.com/CN02233/order_ai.git
+cd order_ai
+
+# 2) Frontend: Vue 2 workbench (a separate repo, cloned next to the backend)
+cd ..
+git clone https://github.com/CN02233/vue_workbench.git
+```
+
+Set up and start each application following sections 1–3 below. The order is: create the MySQL
+database and apply migrations (section 2), start the Python API (section 1), start Spring Boot
+(section 2), then start the Vue workbench (section 3).
 
 ## Business model
 
@@ -57,7 +78,7 @@ Business demo data remains in MySQL and is managed by Java. Python API docs: `ht
 
 ## 2. Start Spring Boot
 
-Spring Boot connects to the same MySQL database (`order_ai`) as the Python setup and reads connection details and the Python service address from the active `local` profile in `springboot-api/src/main/resources/application-local.yml`. The base `application.yml` activates this profile, so no command-line or IDE environment variables are required. Edit the profile YAML to change these values.
+Spring Boot connects to the same MySQL database (`order_ai`) as the Python setup and reads connection details and the Python service address from the active `local` profile in `springboot-api/src/main/resources/application-local.yml`. That file holds real credentials and is gitignored — it is never committed. To create your own, copy the committed template `springboot-api/src/main/resources/application-local.example.yml` to `application-local.yml` and replace the `CHANGE_ME` placeholders with your local MySQL settings. The base `application.yml` activates the `local` profile, so no command-line or IDE environment variables are required. Edit the profile YAML to change these values.
 
 For an existing database, apply the migrations in `springboot-api/src/main/resources/db/migration/`
 in version order (V2 → V12), each exactly once. There is no Flyway dependency; run them with the
@@ -84,12 +105,14 @@ mvn spring-boot:run
 
 The proxy listens on port 8081 and forwards requests to the Python API at port 8000. Override with `BUSINESS_API_URL` if needed.
 
-## 3. Start Vue 2 workbench
+## 3. Start Vue 2 workbench (separate repository)
+
+The frontend lives in its own repo cloned alongside this one, not under `order_ai/`:
 
 ```sh
-cd vue-workbench
+cd ../vue_workbench
 npm install
-npm run serve
+npm run serve       # http://localhost:8082
 npm run format      # prettier --write, 100 columns, single quotes, no semicolons
 ```
 
@@ -97,7 +120,7 @@ Front-end style is enforced by Prettier (`.prettierrc.json`): 100-column lines, 
 single quotes, no semicolons, one attribute per line when a tag no longer fits. Run `npm run format`
 before committing; `npm run format:check` only verifies.
 
-Open `http://localhost:8080`. Vue sends `/api` requests through the dev proxy to Spring Boot (default `http://localhost:8081`; override with `BUSINESS_API_URL` when testing another instance). The workbench renders create/edit as modal dialogs: customer, product and order references are chosen from dropdowns, stock changes go through the dedicated adjustment endpoint, refund return lines are picked from the selected order's items, and a shipment is created by choosing an order and confirming how many units of each line go into the parcel.
+Open `http://localhost:8082`. Vue sends `/api` requests through the dev proxy to Spring Boot (default `http://localhost:8081`; override with `BUSINESS_API_URL` when testing another instance). The workbench renders create/edit as modal dialogs: customer, product and order references are chosen from dropdowns, stock changes go through the dedicated adjustment endpoint, refund return lines are picked from the selected order's items, and a shipment is created by choosing an order and confirming how many units of each line go into the parcel.
 
 ## Database migrations
 
@@ -120,12 +143,12 @@ The tests run against in-memory H2 with `ddl-auto: create-drop` (`src/test/resou
 
 ## Run frontend tests
 
-The workbench carries two layers, both in `vue-workbench`. They complement the backend suites: the
-Jest run proves the browser refuses illegal options before a request is ever sent, and the Playwright
-run proves the rendered page actually behaves that way.
+The workbench carries two layers, both in the separate frontend repository. They complement the
+backend suites: the Jest run proves the browser refuses illegal options before a request is ever
+sent, and the Playwright run proves the rendered page actually behaves that way.
 
 ```sh
-cd vue-workbench
+cd ../vue_workbench
 npm install
 
 npm run test:unit                     # Jest + Vue Test Utils, no backend required
@@ -229,9 +252,8 @@ GROQ_MODEL=openai/gpt-oss-120b
 LLM_TIMEOUT_SECONDS=15
 ```
 
-EN: If you already have a local `python-api/.env`, check whether it still pins the old
-`llama-3.3-70b-versatile` model and update it to `openai/gpt-oss-120b`.
-中文：如果本地 `python-api/.env` 中仍固定使用旧模型 `llama-3.3-70b-versatile`，请改为 `openai/gpt-oss-120b`。
+The model is `openai/gpt-oss-120b` everywhere: this documented example, `.env.example` and the code
+defaults. If a stale local `.env` pins any other model, reset it to `openai/gpt-oss-120b`.
 
 Without `GROQ_API_KEY` the service runs deterministically on rules, so no key is
 needed for local development or tests. Service logs record request id, AI
@@ -267,8 +289,10 @@ duplicate. Configure the model in `python-api/.env` (`GROQ_MODEL=openai/gpt-oss-
 read timeout (20s) is longer than the Python LLM timeout (15s) so Java never times out first.
 
 Full requirement-to-implementation trace and acceptance evidence are in `docs/REQUIREMENTS.md` and
-the `outputs/T9_*.md` reports; the environment/Groq/migration/architecture notes live in
-`docs/ARCHITECTURE.md`.
+the `outputs/T9_*.md` reports (final acceptance: `outputs/T9_final_acceptance_report.md`); the
+environment/Groq/migration/architecture notes live in `docs/ARCHITECTURE.md`. The `outputs/` reports
+live at the workspace root, one level above this repository, and are archived separately from both
+git repositories.
 
 ## Main API endpoints
 

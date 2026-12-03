@@ -402,10 +402,29 @@ CREATE INDEX idx_chat_messages_session_created ON chat_messages(session_id, crea
 ## 4. 全新库完整 DDL
 
 `springboot-api/src/main/resources/schema.sql` 是全新库的完整建表脚本，已折叠 V2–V12，
-包含 17 张表：`customers`、`products`、`orders`、`order_items`、`shipments`、`shipment_items`、
-`shipment_events`、`inquiries`、`inquiry_analysis`、`inquiry_handling_record`、`chat_sessions`、
-`chat_messages`、`refund_requests`、`refund_return_items`、`stock_movements`（及索引/约束）。
-该文件较长，原文以源码为准，此处不重复粘贴，避免两处漂移。
+实际创建 **15 张表**：`customers`、`products`、`orders`、`order_items`、`shipments`、
+`shipment_items`、`shipment_events`、`inquiries`、`inquiry_analysis`、`inquiry_handling_record`、
+`chat_sessions`、`chat_messages`、`refund_requests`、`refund_return_items`、`stock_movements`
+（及索引/约束）。该文件较长，原文以源码为准，此处不重复粘贴，避免两处漂移。
+
+**核对口径（15 张 / 17 张）**：这两个数字并不矛盾，指的是不同的库：
+
+| 库 | 表数 | 来源 |
+|---|---|---|
+| 全新库（`schema.sql`） | **15** | `grep -c "CREATE TABLE" schema.sql` = 15，已折叠 V2–V12 |
+| 本地升级库（V12 应用后，T9-8 实测） | **17** | 迁移前 15 张 + V12 新增 2 张（`chat_sessions`/`chat_messages`） |
+
+- **V2–V12 迁移新增的表共 9 张**：V3 `refund_return_items`、V4 `stock_movements`、
+  V5 `shipments`/`shipment_items`/`shipment_events`、V8 `inquiry_analysis`/`inquiry_handling_record`、
+  V12 `chat_sessions`/`chat_messages`。其余 6 张（`customers`/`products`/`orders`/`order_items`/
+  `inquiries`/`refund_requests`）是基础表，由初始版本建立，增量迁移不再 `CREATE`。
+  6 + 9 = 15，与 `schema.sql` 完全一致，**没有缺失应存在的表**。
+- 本地升级库迁移前是 15 张、且 `chat_sessions`/`chat_messages` 不存在，说明它是从更早期的
+  基础库逐步升级而来，历史沿革与一次性 `schema.sql` 建库不同；因此其表数（V12 后 17）不能直接
+  与全新库的 15 相减来判断缺表。判断"是否缺表"应比对**表名集合**而非总数：全新库 15 张表名已
+  覆盖所有业务实体，与迁移链最终态一致。
+- 如需在本机复核当前表数（只读），用：
+  `SELECT COUNT(*) FROM information_schema.tables WHERE table_schema='order_ai';`
 
 ## 5. 种子数据 CUD（演示库）
 

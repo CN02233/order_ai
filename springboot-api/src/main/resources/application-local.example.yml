@@ -1,0 +1,38 @@
+# EN: Template for the active `local` profile. Copy this file to
+#     `application-local.yml` next to it, then replace every CHANGE_ME placeholder with your
+#     own values. The real `application-local.yml` is gitignored and must never be committed.
+# 中文：`local` profile 的模板。把本文件复制为同目录下的 `application-local.yml`，
+#     再将所有 CHANGE_ME 占位符替换为你的本地值。真实的 application-local.yml 已被 gitignore，
+#     绝不能提交。
+#
+# EN: Do not edit application.yml to store credentials; it only activates this profile and
+#     holds non-secret defaults (page size, log level, AI timeouts).
+# 中文：不要把凭据写进 application.yml；它只负责激活本 profile 并保存非敏感默认值
+#     （分页大小、日志级别、AI 超时）。
+
+spring:
+  datasource:
+    # EN: MySQL JDBC URL. Change host/port/database name as needed.
+    # 中文：MySQL JDBC URL，按需修改主机、端口与库名。
+    url: jdbc:mysql://CHANGE_ME_HOST:3306/CHANGE_ME_DATABASE?useSSL=false&allowPublicKeyRetrieval=true&serverTimezone=UTC
+    driver-class-name: com.mysql.cj.jdbc.Driver
+    username: CHANGE_ME_USER
+    password: CHANGE_ME_PASSWORD
+  jpa:
+    hibernate:
+      # EN: Schema is managed by the V2-V12 SQL migrations, so use `validate` (never `update`).
+      # 中文：表结构由 V2-V12 迁移脚本管理，使用 `validate`（不要用 `update`）。
+      ddl-auto: validate
+    open-in-view: false
+
+app:
+  ai:
+    # EN: Address of the Python FastAPI service that serves /analyze-inquiry and /chat/stream.
+    # 中文：提供 /analyze-inquiry 与 /chat/stream 的 Python FastAPI 服务地址。
+    base-url: http://127.0.0.1:8000
+    # EN: Connect/read timeouts are already defaulted in application.yml (3s / 20s).
+    #     Override here only if you need a different value; keep read > Python LLM timeout (15s).
+    # 中文：连接/读超时已在 application.yml 中设为默认（3s / 20s）。
+    #     仅在需要不同值时于此覆盖；读超时须大于 Python LLM 超时（15s）。
+    # connect-timeout-seconds: 3
+    # read-timeout-seconds: 20
